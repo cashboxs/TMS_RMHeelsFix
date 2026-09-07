@@ -1,0 +1,11 @@
+/build/
+/.vs/
+*.user
+*.suo
+*.VC.db
+*.pdb
+*.dll
+*.lib
+*.exp
+
+external/SKSEMenuFramework.h
