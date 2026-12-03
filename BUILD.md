@@ -1,9 +1,26 @@
-# Build — Dynamic RM Heel Fix 4.0 (internal version 4.0.1)
+# Building Dynamic RM Heel Fix
 
-## Existing TMS SDK (validated project configuration)
-Windows x64, MSVC 19.51.36256, Windows SDK 10.0.26100.0, Ninja, CMake >=3.24, C++23, /MD, iterator debug level 0. Set user environment variable `TMS_MODERN_ROOT` to the SDK root. Do not replace the legacy global VCPKG_ROOT. Start Visual Studio in x64 mode, open this directory and choose Release or Debug; alternatively `cmake --preset release` then `cmake --build --preset release` in an x64 developer shell. Outputs `build/release/TMS_RMHeelFix.dll` or `build/debug/TMS_RMHeelFix.dll`. Debug also uses release CRT/STL ABI. No automatic deployment or SDK update.
+Release 4.0 / build 4.0.1
 
-Required SDK paths relative to TMS_MODERN_ROOT:
+## Toolchain
+
+| Component | Required configuration |
+| --- | --- |
+| Platform | Windows x64 |
+| Compiler | MSVC 19.51.36256 |
+| Windows SDK | 10.0.26100.0 |
+| CMake | 3.24 or later |
+| Generator | Ninja |
+| C++ standard | C++23 |
+| CRT / STL ABI | /MD, `_ITERATOR_DEBUG_LEVEL=0` |
+| vcpkg target / host | x64-windows-static-md / x64-windows |
+| CommonLibSSE-NG | 12.1.0, commit `8ffc2b74af015f837de53cc02b0cb470a15678e4` |
+
+Both Debug and Release use the Release CRT/STL ABI. The project imports a source-built CommonLibSSE static library and uses preinstalled vcpkg dependencies. Automatic dependency installation and SDK rebuilding are disabled in the project presets.
+
+## SDK layout
+
+Set the `TMS_MODERN_ROOT` environment variable to the SDK root. The following paths are relative to that root:
 
 ```text
 SDK/vcpkg-modern/scripts/buildsystems/vcpkg.cmake
@@ -16,12 +33,36 @@ Cache/registries/
 Cache/binary/
 ```
 
-## Reconstruct the SDK from source
-The pinned NG commit is `8ffc2b74af015f837de53cc02b0cb470a15678e4`. Obtain the exact checkout and all required submodules: `git clone --recurse-submodules https://github.com/alandtse/CommonLibSSE-NG.git` then `git checkout 8ffc2b74af015f837de53cc02b0cb470a15678e4` and `git submodule update --init --recursive`. Verify local modifications and include any patch used for the distributed binary. The NG configuration is SE=ON, AE=ON, VR=OFF, BUILD_TESTS=OFF, SKSE_SUPPORT_XBYAK=OFF, SKSE_SUPPORT_PATCH_SAFETY=OFF, REX_OPTION_INI/JSON/TOML=OFF, COMMONLIB_PREBUILT=OFF, COMMONLIB_ENABLE_IPO=OFF, Release, /MD, x64-windows-static-md. The original local SDK setup/rebuild procedure (P4.4.1) and actual package resolution are not supplied here. The following is a reference command for an existing matching toolchain and dependency tree, not a verified replacement for that procedure.
+The presets select the SDK-local vcpkg toolchain; the global `VCPKG_ROOT` does not need to be changed.
+
+## Build the plugin
+
+Open the project folder in Visual Studio and select the Release or Debug preset, or run the following in an x64 MSVC developer shell from the repository root:
+
+```powershell
+cmake --preset release
+cmake --build --preset release
+```
+
+The output is `build/release/TMS_RMHeelFix.dll`. For a Debug build, use the `debug` preset; its output is `build/debug/TMS_RMHeelFix.dll`.
+
+Install the DLL in `Data/SKSE/Plugins/` along with the mod's configuration files. There is no automatic game deployment step.
+
+## CommonLibSSE-NG source and configuration
+
+Obtain the pinned upstream source and submodules:
 
 ```powershell
 $root = $env:TMS_MODERN_ROOT
 $ng = "$root/SDK/CommonLibSSE-NG/8ffc2b74"
+git clone https://github.com/alandtse/CommonLibSSE-NG.git $ng
+git -C $ng checkout 8ffc2b74af015f837de53cc02b0cb470a15678e4
+git -C $ng submodule update --init --recursive
+```
+
+The SDK must use SE and AE support, with VR, tests, Xbyak, patch safety, REX INI/JSON/TOML, prebuilt mode and IPO disabled. The following reference commands build CommonLibSSE using an existing matching toolchain and dependency tree:
+
+```powershell
 $deps = "$root/Dependencies/modern-v12.1.0/probe-release/vcpkg_installed"
 cmake -S $ng -B "$root/Dependencies/modern-v12.1.0/ng-source-build" -G Ninja `
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=cl.exe `
@@ -36,10 +77,23 @@ cmake -S $ng -B "$root/Dependencies/modern-v12.1.0/ng-source-build" -G Ninja `
 cmake --build "$root/Dependencies/modern-v12.1.0/ng-source-build" --target CommonLibSSE
 ```
 
-After verifying the resulting static library and header ABI, place it at the expected prebuilt location above. Do not overwrite the validated SDK while experimenting. The project's `vcpkg.json` gives baseline and minimum package versions, not the final resolved lock. Recover the exact versions/port revisions, registry settings, toolchain revision and patches from the local SDK. Do not simply upgrade the packages.
+Place the resulting ABI-compatible static library at the prebuilt path shown in the SDK layout. The plugin CMake configuration checks the compiler, SDK and dependency paths and reports the library SHA-256. It also generates `modern-target-audit.txt` with the imported target's configuration and link inputs.
 
-## Corresponding-source release checklist
-Before distributing the DLL, preserve the exact project source, build/install instructions, NG checkout and submodule revisions, actual local patches, dependency versions and source/port recipes, and all applicable upstream copyright/license notices. Copy actual notices from the SDK source and `vcpkg_installed/x64-windows-static-md/share/<package>/copyright` for used components; inspect link inputs and the generated `modern-target-audit.txt`. Make necessary corresponding source available with the DLL at no extra charge under GPLv3 section 6(d), with clear source directions beside the binary download. Use an immutable release tag/archive; a mutable upstream main branch or an unverified prebuilt library is insufficient by itself. Confirm header provenance. Match the official distribution to the actual compiled revision. Include LICENSE, COPYRIGHT.md, ADDITIONAL_TERMS.md, THIRD_PARTY_NOTICES.md and relevant upstream notices with the binary. No DLL or actual user INI is included in this source archive.
+## Build reproducibility
+
+`vcpkg.json` records a baseline and minimum package versions; it is not a lockfile for the installed SDK. The exact resolved ports, toolchain revision, any local patches and the complete SDK bootstrap procedure are not included in this source tree. The SDK build commands above are a reference for an existing matching environment, not a verified clean-machine build procedure.
+
+For license and corresponding-source information, see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [CommonLibSSE-NG source information](licenses/CommonLibSSE-NG/SOURCE.md).
 
 ## Tests
-`g++ -std=c++17 -O2 tests/RotationCompatTest.cpp -o rotation_test` and `g++ -std=c++17 -O2 tests/PolicyRegressionTest.cpp -o policy_test`; execute both. These standalone tests do not validate the Windows ABI or actual game execution.
+
+The standalone rotation and policy tests do not require Skyrim or CommonLibSSE-NG. From the repository root, using a compiler with C++17 support (GCC example):
+
+```sh
+g++ -std=c++17 -O2 tests/RotationCompatTest.cpp -o rotation_test
+g++ -std=c++17 -O2 tests/PolicyRegressionTest.cpp -o policy_test
+./rotation_test
+./policy_test
+```
+
+These tests exercise mathematical and policy behavior independently of the Windows ABI and game runtime.

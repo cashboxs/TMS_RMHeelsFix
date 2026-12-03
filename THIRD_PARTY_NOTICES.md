@@ -1,18 +1,33 @@
 # Third-party notices
 
-Dynamic RM Heel Fix original material is GPL-3.0-only; third-party materials retain their own licenses and copyright notices.
+Dynamic RM Heel Fix original project material is licensed under GPL-3.0-only. Third-party materials retain their own copyright notices, licenses and applicable additional permissions.
 
 ## CommonLibSSE-NG
-Statically linked v12.1.0, commit `8ffc2b74af015f837de53cc02b0cb470a15678e4`; upstream GPL-3.0-or-later with additional permissions. See `licenses/CommonLibSSE-NG/` for the standard GPL text, upstream exception wording and source reference. Preserve all upstream notices and actual corresponding source.
+
+- Version: 12.1.0
+- Revision: `8ffc2b74af015f837de53cc02b0cb470a15678e4`
+- Integration: static linking
+- License: GPL-3.0-or-later with upstream additional permissions
+- Source: https://github.com/alandtse/CommonLibSSE-NG/tree/8ffc2b74af015f837de53cc02b0cb470a15678e4
+
+See [COPYING.txt](licenses/CommonLibSSE-NG/COPYING.txt), [EXCEPTIONS.md](licenses/CommonLibSSE-NG/EXCEPTIONS.md) and [SOURCE.md](licenses/CommonLibSSE-NG/SOURCE.md). The upstream license and exceptions are not changed by the license of original Dynamic RM Heel Fix material.
 
 ## SKSE Menu Framework API
-`src/SKSEMenuFramework.h` is the supplied SDK header, unmodified in this release preparation. The official API repository declares LGPL-2.1: https://github.com/QTR-Modding/SKSE-Menu-Framework-3-API . Standard LGPLv2.1 text is included in `licenses/SKSEMenuFramework/`. Confirm the actual supplied header's revision, applicable notices and any differences before public distribution; no claim of RHF copyright over this header. Preserve any embedded third-party notices, including those applicable to ImGui-derived definitions. SHA-256: `1404f2846b5979896873b5b0df9897f81a000da6e848be8ae6481b993489ecfc`.
+
+- Header: `src/SKSEMenuFramework.h`
+- Upstream API repository: https://github.com/QTR-Modding/SKSE-Menu-Framework-3-API
+- Upstream API license: LGPL-2.1 (see [license text](licenses/SKSEMenuFramework/LGPL-2.1.txt))
+
+The header is included without claiming project copyright over third-party material. The exact upstream revision and provenance of the bundled header have not been established. Its SHA-256 is `1404f2846b5979896873b5b0df9897f81a000da6e848be8ae6481b993489ecfc`. Any applicable embedded third-party notices, including those for ImGui-derived definitions, remain in effect.
 
 ## Runtime interoperability
-RaceMenu/SKEE interface declarations and RHF adapters enable communication with an external runtime module. No RaceMenu binary is bundled. Upstream reference: https://github.com/expired6978/SKSE64Plugins . Verify provenance and permissions for any copyrightable external declarations or implementation material if present. Original RHF material only is covered by its license notice. Skyrim, SKSE, RaceMenu and optional scene frameworks are independent runtime components; their names identify compatibility, not endorsement.
 
-## Linked libraries and build dependencies
-The imported CMake target links spdlog and DirectXTK; fmt is found through the package configuration. Other dependencies are recorded in `vcpkg.json`. This is not proof of the exact linked closure. The local SDK's actual package versions, copyright notices, sources and patches must accompany or be made available with the corresponding-source distribution as required. Retain notices for all used components, not just GPL code. Do not assume every installed package is linked.
+RaceMenu/SKEE interface declarations and adapters provide interoperability with an external runtime module. Reference: https://github.com/expired6978/SKSE64Plugins. RaceMenu binaries are not included. No third-party material is relicensed by the project's copyright notice; permissions for any copyrightable external declarations remain subject to their respective owners' terms.
 
-## Release verification
-The local SDK archive, vcpkg installed status and build history were not supplied in this project archive. Before publishing, use `BUILD.md` to verify them and supply the actual notices/source.
+Skyrim, SKSE, RaceMenu and optional scene frameworks are independent runtime components. Their names identify compatibility and do not imply endorsement.
+
+## Build dependencies and corresponding source
+
+The CMake configuration imports CommonLibSSE-NG and links spdlog and DirectXTK, with fmt resolved through the package configuration. The dependency manifest is [vcpkg.json](vcpkg.json). Exact linked components and resolved versions depend on the SDK used for the build.
+
+Corresponding source for a distributed binary must include the applicable project and dependency source, required build and installation scripts, local modifications, and applicable license and copyright notices, in accordance with their respective terms and GPLv3. See [BUILD.md](BUILD.md) for the SDK configuration and current reproducibility limits. The exact resolved SDK dependency notices and complete bootstrap records are not included in this source tree.
