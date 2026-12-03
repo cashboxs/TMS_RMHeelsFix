@@ -1,8 +1,17 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 cashboxs (original project material only)
+// Dynamic RM Heel Fix. GPLv3 Section 7 terms: see ADDITIONAL_TERMS.md.
+// Third-party material retains its own terms; see THIRD_PARTY_NOTICES.md.
+
 #pragma once
 
 #include <limits>
 
 #include "Config.h"
+#include "StandingSurfaceSolvePolicy.h"
+#include "SittingSeatSolvePolicy.h"
+#include "SittingPelvisBlendPolicy.h"
+#include "SittingEquipmentPolicy.h"
 #include "RacePresets.h"
 #include "SKEEInterface.h"
 
@@ -16,19 +25,34 @@ namespace TMS::RMHeelFix
         public SKEE::IAddonAttachmentInterface
     {
     public:
+        enum class PlayerPoseOwner : std::uint8_t
+        {
+            kNone = 0,
+            kSeated,
+            kStanding
+        };
+
         static HeelFixManager& GetSingleton();
 
         bool Initialize(const Config& config);
+        void SetRuntimeEnabled(bool enabled);
+        void SetDebugLogging(bool enabled) noexcept { config_.debugLog = enabled; }
+        [[nodiscard]] bool IsRuntimeEnabled() const noexcept { return runtimeEnabled_.load(std::memory_order_acquire); }
+        [[nodiscard]] bool HasActiveHeel(RE::Actor* actor) const;
+        [[nodiscard]] std::optional<float> GetActiveHeelHeight(RE::Actor* actor) const;
         void OnPostLoadGame();
-        void SetStandingLeanManualHeightScale(float value);
-        [[nodiscard]] float GetStandingLeanManualHeightScale() const;
-        void SetSittingManualSeatOffset(float value);
-        [[nodiscard]] float GetSittingManualSeatOffset() const;
-        [[nodiscard]] RaceCalibration GetCurrentPlayerRaceCalibration() const;
-        bool SaveCurrentPlayerRaceCalibration();
         bool ResetCurrentPlayerRaceCalibration();
+
+        void SetRaceStandingHeightScale(const RacePresetKey& key, float value);
+        void SetRaceSittingSeatOffset(const RacePresetKey& key, float value);
+        bool SaveRaceCalibration(const RacePresetKey& key);
         void SetAdultSceneSuspended(bool suspended);
         [[nodiscard]] bool IsAdultSceneSuspended() const noexcept;
+
+        [[nodiscard]] PlayerPoseOwner GetPlayerPoseOwner() const noexcept;
+        [[nodiscard]] bool ShouldCancelPlayerHeelRootForCurrentPose() const noexcept;
+        [[nodiscard]] bool IsPlayerSittingSeatReady() const noexcept;
+        [[nodiscard]] std::optional<float> PlayerSittingEquipmentEffort() const noexcept;
 
         RE::BSEventNotifyControl ProcessEvent(
             const RE::TESEquipEvent* event,
@@ -84,15 +108,6 @@ namespace TMS::RMHeelFix
             bool valid{ false };
         };
 
-        struct SurfaceProbeResult
-        {
-            float surfaceZ{ 0.0f };
-            float targetZ{ 0.0f };
-            float drop{ 0.0f };
-            float normalZ{ 0.0f };
-            bool valid{ false };
-        };
-
         struct ContactSurfaceSample
         {
             PosePoint origin{};
@@ -122,6 +137,7 @@ namespace TMS::RMHeelFix
             std::uint32_t acceptedCount{ 0 };
             std::uint32_t clusterCount{ 0 };
             bool valid{ false };
+            std::vector<PosePoint> supportPoints{};
         };
 
         struct LegPose
@@ -161,7 +177,7 @@ namespace TMS::RMHeelFix
             float targetKneeFlex{ 0.0f };
             float hipDelta{ 0.0f };
             float kneeDelta{ 0.0f };
-            
+
             float rawVerticalSpan{ 0.0f };
             float canonicalVerticalSpan{ 0.0f };
             float statureFootDelta{ 0.0f };
@@ -182,11 +198,6 @@ namespace TMS::RMHeelFix
             float leftFootLiftWorldZ{ 0.0f };
             float rightFootLiftWorldZ{ 0.0f };
 
-            float standingHeightMeasuredDZ{ 0.0f };       
-            float standingHeightStatureDelta{ 0.0f };     
-            float standingHeightRequiredDrop{ 0.0f };     
-            float standingHeightUnitsPerDegree{ 0.0f };   
-            float standingHeightSpineDelta{ 0.0f };       
             LegSolverResult left{};
             LegSolverResult right{};
             StablePoseMode mode{ StablePoseMode::kNone };
@@ -198,7 +209,7 @@ namespace TMS::RMHeelFix
             RE::FormID formID{ 0 };
             RE::FormID furnitureRefID{ 0 };
             RE::FormID furnitureBaseID{ 0 };
-            VanillaRaceFamily raceFamily{ VanillaRaceFamily::kUnsupported };
+            RacePresetKey raceKey{};
             float raceStandingHeightScale{ 1.0f };
             float raceSittingSeatOffset{ 0.0f };
             float heelHeight{ 0.0f };
@@ -217,6 +228,8 @@ namespace TMS::RMHeelFix
 
             bool allowHeelClear{ false };
             bool rootRecoveryPending{ false };
+
+            bool pendingEquipmentVisualCheck{ false };
             std::uint32_t rechecksRemaining{ 0 };
             TimePoint nextRecheck{};
             TimePoint keepAliveUntil{};
@@ -225,42 +238,58 @@ namespace TMS::RMHeelFix
             bool hasBasePose{ false };
             StablePoseMode stableMode{ StablePoseMode::kNone };
             SolverResult solved{};
+            SittingEquipment::Signature sittingFootwear{};
+            SittingEquipment::Signature sittingEquipCandidate{};
+            bool sittingEquipPending{};
+            bool sittingEquipCandidateValid{};
+            bool sittingEquipReleasing{};
+            bool sittingEquipDirty{};
+            bool sittingSeatAfterEquipment{};
+            float sittingEquipEffort{};
+            float sittingEquipReleaseFrom{};
+            float sittingEquipPelvisFrom{};
+            TimePoint sittingEquipQuietSince{};
+            TimePoint sittingEquipReleaseAt{};
+            TimePoint sittingEquipRootRetryAt{};
+            unsigned sittingEquipRootChecks{};
+            std::optional<SKEE::INiTransformInterface::Position> sittingPelvisSubmitted{};
+            SittingSeatSolve::State sittingSeatSolve{};
+            bool sittingSeatPending{};
+            bool sittingSeatReleaseAfterSettle{};
+            TimePoint sittingSeatNext{};
+            RE::FormID sittingSeatRef{};
+            float sittingSeatZ{};
+            SittingPelvisBlend::State sittingPelvisBlend{};
+            TimePoint sittingPelvisBlendStartedAt{};
+
+            bool carriageProbeSession{ false };
+            bool carriageRootIsolationSession{ false };
+            bool carriageAfterExit{ false };
+            TimePoint carriageEnteredAt{};
+            TimePoint carriageNextSample{};
+            TimePoint carriageExitStateAt{};
+            std::uint32_t carriageSampleCount{ 0 };
+            std::uint8_t carriageAfterExitCount{ 0 };
+            std::uint32_t carriagePreviousSit{ 0xFFFFFFFFu };
+            FurniturePhase carriagePreviousPhase{ FurniturePhase::kNone };
+
+            bool standingSpineBlendStarted{ false };
+            bool standingSpineBlendActive{ false };
+            TimePoint standingSpineBlendStartedAt{};
+            float standingSpineBlendFrom{ 0.0f };
+            float standingSpineBlendTarget{ 0.0f };
+            float standingSpineBlendCurrent{ 0.0f };
 
             float solvedHeelHeight{ 0.0f };
 
-            bool contactProbePending{ false };
-            TimePoint contactProbeAt{};
-            std::string contactProbeReason{};
-            std::uint32_t contactSolveIteration{ 0 };
-            float contactLastMeanDZ{ 0.0f };
-            float contactLastMeanDistance{ 0.0f };
-            bool contactAwaitingPropagation{ false };
-            float contactPropagationReferenceMeanZ{ 0.0f };
-            std::uint32_t contactPropagationWaits{ 0 };
             TimePoint contactSettleUntil{};
-            float contactBestAbsError{ std::numeric_limits<float>::max() };
-            float contactBestSpine{ 0.0f };
-            bool contactBestValid{ false };
 
             bool contactSurfaceProbePending{ false };
             TimePoint contactSurfaceProbeAt{};
+            unsigned contactSurfaceProbeStage{ 0 };
             bool contactSurfaceProbeLogged{ false };
-
-            bool standingHeightNormalizeApplied{ false };
-            std::uint8_t standingHeightStage{ 0 };
-            TimePoint standingHeightStageStartedAt{};
-            bool standingHeightHasLastMeanHandZ{ false };
-            float standingHeightLastMeanHandZ{ 0.0f };
-            std::uint32_t standingHeightQuietCount{ 0 };
-            float standingHeightRawHandMeanZ{ 0.0f };
-            float standingHeightRawFootMeanZ{ 0.0f };
-            float standingHeightRawSpan{ 0.0f };
-            float standingHeightCanonicalSpan{ 0.0f };
-            float standingHeightStatureDelta{ 0.0f };
-            float standingHeightObservedLift{ 0.0f };
-            float standingHeightRequiredDrop{ 0.0f };
-            float standingHeightCalibrationStartMeanZ{ 0.0f };
-            float standingHeightCalibrationStepDeg{ 0.0f };
+            StandingSurfaceSolve::State standingSurfaceSolve{};
+            ContactSurfaceResult standingSurfaceReference{};
 
             bool stablePoseVerifyPending{ false };
             TimePoint stablePoseVerifyAt{};
@@ -306,6 +335,15 @@ namespace TMS::RMHeelFix
         void StartTicker();
         void Wake();
         void TickMainThread();
+        bool UsesPlayerSittingEquipment(RE::Actor* actor, const ActorState& state) const;
+        SittingEquipment::Signature ReadSittingFootwear(RE::Actor* actor) const;
+        void QueuePlayerSittingEquipment(RE::Actor* actor, ActorState& state);
+        void AdvancePlayerSittingEquipment(RE::Actor* actor, ActorState& state, TimePoint now);
+        void RepairPlayerSittingEquipmentNodes(RE::Actor* actor, ActorState& state);
+        bool PlayerSittingEquipmentRootReady(RE::Actor* actor, const ActorState& state) const;
+        void AdvancePlayerSittingSeat(RE::Actor* actor, ActorState& state, TimePoint now);
+        bool WritePlayerSittingPelvis(RE::Actor* actor, ActorState& state, float worldZ);
+        void AdvancePlayerSittingPelvisBlend(RE::Actor* actor, ActorState& state, TimePoint now);
 
         ActorState& GetOrCreateState(RE::Actor* actor);
         void RefreshRaceCalibration(RE::Actor* actor, ActorState& state, bool logChange = false);
@@ -319,9 +357,6 @@ namespace TMS::RMHeelFix
         void ReapplyRootTransforms(RE::Actor* actor, ActorState& state, std::string_view reason);
         void LogVisualRoot(RE::Actor* actor, const ActorState& state, std::string_view reason) const;
         void LogCameraProbe(RE::Actor* actor, const ActorState& state, std::string_view reason) const;
-        void ScheduleStandingContactProbe(ActorState& state, std::string_view reason);
-        void LogStandingContactProbe(RE::Actor* actor, ActorState& state);
-        SurfaceProbeResult ProbeSurfaceBelowHand(RE::Actor* actor, const PosePoint& hand) const;
         void ScheduleContactSurfaceProbe(ActorState& state);
         void RunContactSurfaceProbe(RE::Actor* actor, ActorState& state);
         ContactSurfaceResult ScanContactSurface(
@@ -353,11 +388,16 @@ namespace TMS::RMHeelFix
         SolverResult SolvePose(const ActorState& state, const PoseSnapshot& pose, StablePoseMode mode) const;
         void RebuildSolver(ActorState& state, StablePoseMode mode, std::string_view reason);
         void ApplySolvedCorrection(RE::Actor* actor, ActorState& state, std::string_view reason);
+        void AdvanceStandingSpineBlend(RE::Actor* actor, ActorState& state, TimePoint now);
+        void LogStandingSpineBlendAnchors(RE::Actor* actor, const ActorState& state, std::string_view stage) const;
         void LogFurnitureTarget(RE::Actor* actor, ActorState& state, RE::TESObjectREFR* furniture, std::string_view eventName) const;
+        void LogCarriageProbe(RE::Actor* actor, const ActorState& state, std::string_view stage) const;
+        void AdvanceCarriageProbe(RE::Actor* actor, ActorState& state, TimePoint now);
         void CleanupOurTransforms(RE::Actor* actor, bool updateVisuals);
         void HandleAttachmentSettled(RE::FormID actorID, RE::FormID armorID);
 
         void EvaluateFurnitureParity(RE::Actor* actor, ActorState& state, std::string_view reason, bool forceLog = false);
+        void FinalizeFurnitureExit(RE::Actor* actor, ActorState& state, std::string_view reason);
         void SetCorrectionDirect(RE::Actor* actor, ActorState& state, bool shouldApply, std::string_view reason);
         void ApplyCorrection(RE::Actor* actor, ActorState& state, float correction, std::string_view reason);
         void RemoveCorrection(RE::Actor* actor, ActorState& state, std::string_view reason);
@@ -366,10 +406,13 @@ namespace TMS::RMHeelFix
         bool IsFemale(RE::Actor* actor) const;
         bool IsFootwearForm(RE::FormID formID) const;
         bool HasOurCorrectionTransforms(RE::Actor* actor) const;
+        bool IsRootVisualOffsetOutOfSync(RE::Actor* actor, float* delta = nullptr) const;
         static const char* PhaseName(FurniturePhase phase);
         static const char* StableModeName(StablePoseMode mode);
 
         Config config_{};
+        std::atomic_bool carriageRootIsolationRequested_{ false };
+        std::atomic_bool runtimeEnabled_{ true };
         std::atomic_bool menuHeightReapplyQueued_{ false };
         std::atomic_bool menuSittingReapplyQueued_{ false };
         SKEE::INiTransformInterface* niTransform_{ nullptr };
@@ -383,5 +426,9 @@ namespace TMS::RMHeelFix
         std::atomic_bool taskQueued_{ false };
         bool sinksRegistered_{ false };
         bool attachmentObserverRegistered_{ false };
+        bool raceMenuRetryPending_{ false };
+        TimePoint nextRaceMenuRetry_{};
+        TimePoint raceMenuRetryDeadline_{};
+        std::uint32_t raceMenuRetryAttempts_{ 0 };
     };
 }

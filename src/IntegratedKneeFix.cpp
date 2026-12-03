@@ -1,6 +1,12 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 cashboxs (original project material only)
+// Dynamic RM Heel Fix. GPLv3 Section 7 terms: see ADDITIONAL_TERMS.md.
+// Third-party material retains its own terms; see THIRD_PARTY_NOTICES.md.
+
 #include "PCH.h"
 #include "IntegratedKneeFix.h"
 #include "HeelFixManager.h"
+#include <initializer_list>
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -37,11 +43,12 @@ namespace TMS::RMHeelFix
     bool IntegratedKneeFix::Initialize(const Config& config)
     {
         config_ = config;
+        runtimeEnabled_.store(config.enabled, std::memory_order_release);
 
         RegisterAdultSceneEvents();
 
         if (!config_.enableIntegratedKneeFix) {
-            spdlog::info("Integrated Knee Fix disabled by config; adult-scene Heel gate remains active");
+            spdlog::info("Integrated Knee Fix disabled by config");
             return true;
         }
 
@@ -50,10 +57,14 @@ namespace TMS::RMHeelFix
         }
 
         nextActorScan_ = Clock::now();
+        nextSKEERetry_ = Clock::now() + std::chrono::milliseconds(750);
+        skeeRetryDeadline_ = Clock::now() + std::chrono::seconds(10);
+        skeeRetryAttempts_ = 0;
         StartTicker();
 
         spdlog::info(
-            "Integrated Knee Fix initialized: limb=true body=true amount={:.3f} bodyAmount={:.3f} npcs={} adultPolicy=heel-off+limb-only ostim={} sexlab={}",
+            "Integrated Knee Fix initialized: master={} limb=true body=true amount={:.3f} bodyAmount={:.3f} npcs={} policy=always-on-while-master-enabled adultBody=off ostim={} sexlab={}",
+            runtimeEnabled_.load(std::memory_order_acquire),
             config_.kneeFixAmount,
             config_.kneeFixBodyAmount,
             config_.enableKneeFixNPCs,
@@ -62,18 +73,93 @@ namespace TMS::RMHeelFix
         return true;
     }
 
+    void IntegratedKneeFix::SetRuntimeEnabled(bool enabled)
+    {
+        const bool old = runtimeEnabled_.exchange(enabled, std::memory_order_acq_rel);
+        if (old == enabled) {
+            return;
+        }
+
+        if (!enabled) {
+            const std::size_t trackedBefore = states_.size();
+            CleanupAllTracked();
+            taskQueued_.store(false, std::memory_order_release);
+
+            if (!niTransform_) {
+                SKEE::Acquire(niTransform_, actorUpdateManager_);
+            }
+            std::uint32_t liveSwept = 0;
+            std::uint32_t keysRemoved = 0;
+            auto scrub = [&](RE::Actor* actor) {
+                if (!actor || !niTransform_) {
+                    return;
+                }
+                const auto* base = actor->GetActorBase();
+                const bool female = base && base->IsFemale();
+                bool changed = false;
+                for (const char* node : { kCorrKneeL, kCorrKneeR, kBodyComp }) {
+                    if (niTransform_->HasNodeTransformPosition(actor, false, female, node, kKneeKey)) {
+                        if (niTransform_->RemoveNodeTransformPosition(actor, false, female, node, kKneeKey)) {
+                            ++keysRemoved;
+                            changed = true;
+                            if (actor->Get3D()) {
+                                niTransform_->UpdateNodeTransforms(actor, false, female, node);
+                            }
+                        }
+                    }
+                }
+                if (changed && actorUpdateManager_ && !actor->IsPlayerRef()) {
+                    actorUpdateManager_->AddTransformUpdate(actor->GetFormID());
+                }
+                ++liveSwept;
+            };
+            scrub(RE::PlayerCharacter::GetSingleton());
+            if (auto* lists = RE::ProcessLists::GetSingleton()) {
+                lists->ForEachHighActor([&](RE::Actor* actorPtrNG) {
+                    if (!actorPtrNG) {
+                        return RE::BSContainer::ForEachResult::kContinue;
+                    }
+                    auto& actor = *actorPtrNG;
+                    if (!actor.IsPlayerRef()) {
+                        scrub(std::addressof(actor));
+                    }
+                    return RE::BSContainer::ForEachResult::kContinue;
+                });
+            }
+            spdlog::info("MasterGate: KneeFix cleanup tracked={} liveSwept={} keysRemoved={} skeeAvailable={}",
+                trackedBefore, liveSwept, keysRemoved, niTransform_ != nullptr);
+            return;
+        }
+
+        nextActorScan_ = Clock::now();
+        if (config_.enableIntegratedKneeFix) {
+            StartTicker();
+        }
+        spdlog::info("MasterGate: Integrated Knee Fix ENABLED; tracked actors remain eligible regardless of heel/furniture state");
+    }
+
     void IntegratedKneeFix::OnPostLoadGame()
     {
-        if (!niTransform_ && SKEE::Acquire(niTransform_, actorUpdateManager_)) {
-            spdlog::info("Integrated Knee Fix acquired RaceMenu NiTransform interface during post-load retry");
+        if (!runtimeEnabled_.load(std::memory_order_acquire)) {
+            CleanupAllTracked();
+            return;
+        }
+        if (!niTransform_) {
+            if (SKEE::Acquire(niTransform_, actorUpdateManager_)) {
+                spdlog::info("Integrated Knee Fix acquired RaceMenu NiTransform interface during post-load retry");
+            } else {
+                nextSKEERetry_ = Clock::now() + std::chrono::milliseconds(750);
+                skeeRetryDeadline_ = Clock::now() + std::chrono::seconds(10);
+                skeeRetryAttempts_ = 0;
+            }
         }
 
         CleanupAllTracked();
         {
             std::scoped_lock lock(sceneMutex_);
             ostimThreads_.clear();
+            ostimThreadFallbackActive_ = false;
             ostimLegacyActive_ = false;
-            ostimThreadModEventsSeen_ = false;
             sexLabClassicActiveCount_ = 0;
             sexLabHookActiveCount_ = 0;
             sexLabClassicSeen_ = false;
@@ -107,7 +193,7 @@ namespace TMS::RMHeelFix
         const SKSE::ModCallbackEvent* event,
         RE::BSTEventSource<SKSE::ModCallbackEvent>*)
     {
-        if (!event) {
+        if (!event || !runtimeEnabled_.load(std::memory_order_acquire)) {
             return RE::BSEventNotifyControl::kContinue;
         }
 
@@ -117,36 +203,27 @@ namespace TMS::RMHeelFix
             std::scoped_lock lock(sceneMutex_);
 
             if (name == "ostim_thread_start") {
-                ostimThreadModEventsSeen_ = true;
-                ostimLegacyActive_ = false;
                 const auto threadID = event->numArg > 0.0f ? static_cast<std::uint32_t>(event->numArg) : 0u;
                 if (threadID != 0) {
                     changed = ostimThreads_.insert(threadID).second || changed;
                 } else {
-                    changed = !ostimLegacyActive_ || changed;
-                    ostimLegacyActive_ = true;
+                    changed = !ostimThreadFallbackActive_ || changed;
+                    ostimThreadFallbackActive_ = true;
                 }
             } else if (name == "ostim_thread_end") {
-                ostimThreadModEventsSeen_ = true;
-                const bool wasLegacyActive = ostimLegacyActive_;
-                ostimLegacyActive_ = false;
                 const auto threadID = event->numArg > 0.0f ? static_cast<std::uint32_t>(event->numArg) : 0u;
                 if (threadID != 0) {
                     changed = ostimThreads_.erase(threadID) > 0 || changed;
                 } else {
-                    changed = wasLegacyActive || changed;
+                    changed = ostimThreadFallbackActive_ || changed;
+                    ostimThreadFallbackActive_ = false;
                 }
             } else if (name == "ostim_start") {
-
-                if (!ostimThreadModEventsSeen_) {
-                    changed = !ostimLegacyActive_ || changed;
-                    ostimLegacyActive_ = true;
-                }
+                changed = !ostimLegacyActive_ || changed;
+                ostimLegacyActive_ = true;
             } else if (name == "ostim_end") {
-                if (!ostimThreadModEventsSeen_) {
-                    changed = ostimLegacyActive_ || changed;
-                    ostimLegacyActive_ = false;
-                }
+                changed = ostimLegacyActive_ || changed;
+                ostimLegacyActive_ = false;
             } else if (sexLabInstalled_) {
                 if (name == "AnimationStart") {
                     if (!sexLabClassicSeen_) {
@@ -184,31 +261,40 @@ namespace TMS::RMHeelFix
 
     void IntegratedKneeFix::RefreshAdultSceneGate()
     {
-        bool blocked = false;
         std::size_t oCount = 0;
         std::size_t slClassicCount = 0;
         std::size_t slHookCount = 0;
+        bool threadFallbackOStim = false;
         bool legacyOStim = false;
         {
             std::scoped_lock lock(sceneMutex_);
             oCount = ostimThreads_.size();
             slClassicCount = sexLabClassicActiveCount_;
             slHookCount = sexLabHookActiveCount_;
+            threadFallbackOStim = ostimThreadFallbackActive_;
             legacyOStim = ostimLegacyActive_;
-            blocked = oCount > 0 || legacyOStim || slClassicCount > 0 || slHookCount > 0;
         }
 
+        const bool ostimActive = oCount > 0 || threadFallbackOStim || legacyOStim;
+        const bool sexLabActive = slClassicCount > 0 || slHookCount > 0;
+        const bool blocked = ostimActive || sexLabActive;
         const bool old = adultSceneActive_.exchange(blocked, std::memory_order_acq_rel);
         bodyBlocked_.store(blocked, std::memory_order_release);
         if (old != blocked) {
             bodyBlockDirty_.store(true, std::memory_order_release);
             HeelFixManager::GetSingleton().SetAdultSceneSuspended(blocked);
+        }
+        if (old != blocked) {
             spdlog::info(
-                "AdultSceneGate {}: HeelFix={} KneeLimb=ON KneeBody={} OStimThreads={} OStimLegacy={} SexLabClassic={} SexLabHook={}",
+                "AdultSceneGate {}: HeelFix={} KneeLimb=ON KneeBody={} "
+                "OStimActive={} OStimThreads={} OStimThreadFallback={} "
+                "OStimLegacy={} SexLabClassic={} SexLabHook={}",
                 blocked ? "ENTER" : "EXIT",
                 blocked ? "OFF" : "ON",
                 blocked ? "OFF" : "ON",
+                ostimActive,
                 oCount,
+                threadFallbackOStim,
                 legacyOStim,
                 slClassicCount,
                 slHookCount);
@@ -230,6 +316,9 @@ namespace TMS::RMHeelFix
 
     void IntegratedKneeFix::QueueTick()
     {
+        if (!runtimeEnabled_.load(std::memory_order_acquire)) {
+            return;
+        }
         bool expected = false;
         if (!taskQueued_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
             return;
@@ -273,7 +362,11 @@ namespace TMS::RMHeelFix
 
         mark(RE::PlayerCharacter::GetSingleton());
         if (auto* lists = RE::ProcessLists::GetSingleton()) {
-            lists->ForEachHighActor([&](RE::Actor& actor) {
+            lists->ForEachHighActor([&](RE::Actor* actorPtrNG) {
+                if (!actorPtrNG) {
+                    return RE::BSContainer::ForEachResult::kContinue;
+                }
+                auto& actor = *actorPtrNG;
                 mark(std::addressof(actor));
                 return RE::BSContainer::ForEachResult::kContinue;
             });
@@ -448,10 +541,32 @@ namespace TMS::RMHeelFix
 
     void IntegratedKneeFix::TickMainThread()
     {
-        if (!config_.enableIntegratedKneeFix || !niTransform_) {
+        if (!runtimeEnabled_.load(std::memory_order_acquire) || !config_.enableIntegratedKneeFix) {
             return;
         }
         const auto now = Clock::now();
+        if (!niTransform_) {
+            if (now < nextSKEERetry_) {
+                return;
+            }
+            ++skeeRetryAttempts_;
+            if (SKEE::Acquire(niTransform_, actorUpdateManager_) && niTransform_) {
+                spdlog::info(
+                    "Integrated Knee Fix acquired RaceMenu NiTransform during late retry attempt {}",
+                    skeeRetryAttempts_);
+                nextActorScan_ = now;
+            } else {
+                if (now >= skeeRetryDeadline_) {
+                    spdlog::warn(
+                        "Integrated Knee Fix: RaceMenu NiTransform still unavailable after {} late retries; stopping retries for this load",
+                        skeeRetryAttempts_);
+                    nextSKEERetry_ = TimePoint::max();
+                } else {
+                    nextSKEERetry_ = now + std::chrono::milliseconds(1000);
+                }
+                return;
+            }
+        }
         if (now >= nextActorScan_) {
             RefreshActorSet();
             nextActorScan_ = now + std::chrono::milliseconds(config_.kneeFixActorScanIntervalMs);
@@ -467,6 +582,7 @@ namespace TMS::RMHeelFix
             if (!ShouldTrack(actor)) {
                 continue;
             }
+
             ApplyActor(actor, state, blocked);
         }
     }

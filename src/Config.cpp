@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 cashboxs (original project material only)
+// Dynamic RM Heel Fix. GPLv3 Section 7 terms: see ADDITIONAL_TERMS.md.
+// Third-party material retains its own terms; see THIRD_PARTY_NOTICES.md.
+
 #include "PCH.h"
 #include "Config.h"
 
@@ -30,6 +35,71 @@ namespace TMS::RMHeelFix
             return fallback;
         }
 
+        bool SaveBoolSetting(std::string_view key, bool enabled)
+        {
+            constexpr auto kPath = "Data/SKSE/Plugins/TMS_RMHeelFix.ini";
+            std::vector<std::string> lines;
+            {
+                std::ifstream in(kPath);
+                std::string line;
+                while (std::getline(in, line)) {
+                    lines.push_back(line);
+                }
+            }
+
+            bool replaced = false;
+            for (auto& line : lines) {
+                const auto trimmed = Trim(line);
+                if (trimmed.empty() || trimmed.front() == ';' || trimmed.front() == '#' || trimmed.front() == '[') {
+                    continue;
+                }
+                const auto split = trimmed.find('=');
+                if (split == std::string::npos) {
+                    continue;
+                }
+                if (Trim(trimmed.substr(0, split)) == key) {
+                    line = std::string(key) + "=" + (enabled ? "true" : "false");
+                    replaced = true;
+                }
+            }
+
+            if (!replaced) {
+                if (!lines.empty() && !lines.back().empty()) {
+                    lines.emplace_back();
+                }
+                lines.emplace_back(std::string(key) + "=" + (enabled ? "true" : "false"));
+            }
+
+            const std::filesystem::path path(kPath);
+            std::error_code ec;
+            std::filesystem::create_directories(path.parent_path(), ec);
+            const auto tempPath = std::filesystem::path(path.string() + ".tmp");
+            {
+                std::ofstream out(tempPath, std::ios::trunc | std::ios::binary);
+                if (!out.is_open()) {
+                    return false;
+                }
+                for (const auto& line : lines) {
+                    out << line << '\n';
+                }
+                out.flush();
+                if (!out.good()) {
+                    return false;
+                }
+                out.close();
+                if (!out.good()) {
+                    return false;
+                }
+            }
+
+            if (!::MoveFileExW(tempPath.c_str(), path.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                std::filesystem::remove(tempPath, ec);
+                return false;
+            }
+            return true;
+        }
+
     }
 
     Config Config::Load()
@@ -55,13 +125,21 @@ namespace TMS::RMHeelFix
             const auto key = Trim(line.substr(0, split));
             const auto value = Trim(line.substr(split + 1));
 
-            if (key == "bEnableNPCs") {
+            if (key == "bEnabled") {
+                cfg.enabled = ParseBool(value, cfg.enabled);
+            } else if (key == "bEnableNPCs") {
                 cfg.enableNPCs = ParseBool(value, cfg.enableNPCs);
+            } else if (key == "bEnableLog") {
+                cfg.logEnabled = ParseBool(value, cfg.logEnabled);
             } else if (key == "bDebugLog") {
                 cfg.debugLog = ParseBool(value, cfg.debugLog);
+            } else if (key == "bVerboseDebugLog") {
+                cfg.verboseDebugLog = ParseBool(value, cfg.verboseDebugLog);
+            } else if (key == "bEnableContactSurfaceProbe") {
+                cfg.enableContactSurfaceProbe = ParseBool(value, cfg.enableContactSurfaceProbe);
             }
         }
-         
+
         cfg.enableKneeFixNPCs = cfg.enableNPCs;
 
         cfg.kneeFixAmount = std::clamp(cfg.kneeFixAmount, 0.0f, 3.0f);
@@ -85,37 +163,10 @@ namespace TMS::RMHeelFix
         cfg.standingLeanMaxKneeFlexDeg = std::clamp(cfg.standingLeanMaxKneeFlexDeg, 0.0f, 120.0f);
         cfg.standingLeanMinTorsoFromVerticalDeg = std::clamp(cfg.standingLeanMinTorsoFromVerticalDeg, 0.0f, 90.0f);
         cfg.standingLeanMaxTorsoFromVerticalDeg = std::clamp(cfg.standingLeanMaxTorsoFromVerticalDeg, cfg.standingLeanMinTorsoFromVerticalDeg, 120.0f);
-        cfg.standingLeanWaistDropRatio = std::clamp(cfg.standingLeanWaistDropRatio, 0.0f, 1.5f);
-        cfg.standingLeanHeightRatio = std::clamp(cfg.standingLeanHeightRatio, 0.0f, 1.5f);
         cfg.standingLeanMaxSpineDeltaDeg = std::clamp(cfg.standingLeanMaxSpineDeltaDeg, 0.0f, 60.0f);
         cfg.standingLeanSpineSign = std::clamp(cfg.standingLeanSpineSign, -1.0f, 1.0f);
-        cfg.standingHeightNormalizeDelayMs = std::clamp<std::uint32_t>(cfg.standingHeightNormalizeDelayMs, 16, 200);
-        cfg.standingHeightNormalizeDeadband = std::clamp(cfg.standingHeightNormalizeDeadband, 0.0f, 5.0f);
-        cfg.standingHeightSettleTimeoutMs = std::clamp<std::uint32_t>(cfg.standingHeightSettleTimeoutMs, 100, 1000);
-        cfg.standingHeightQuietSamples = std::clamp<std::uint32_t>(cfg.standingHeightQuietSamples, 1, 6);
-        cfg.standingHeightQuietEpsilon = std::clamp(cfg.standingHeightQuietEpsilon, 0.01f, 2.0f);
-        cfg.standingHeightRootPropagationTolerance = std::clamp(cfg.standingHeightRootPropagationTolerance, 0.10f, 5.0f);
-        cfg.standingHeightCalibrationStepDeg = std::clamp(cfg.standingHeightCalibrationStepDeg, 0.5f, 8.0f);
-        cfg.standingHeightMinResponsePerDeg = std::clamp(cfg.standingHeightMinResponsePerDeg, 0.01f, 2.0f);
-        cfg.standingHeightReferenceScale = std::clamp(cfg.standingHeightReferenceScale, 0.50f, 1.50f);
-        cfg.standingHeightScaleDeadband = std::clamp(cfg.standingHeightScaleDeadband, 0.0f, 0.10f);
-        cfg.standingHeightMaxDrop = std::clamp(cfg.standingHeightMaxDrop, 0.0f, 30.0f);
-        cfg.standingHeightMaxSpineDeltaDeg = std::clamp(cfg.standingHeightMaxSpineDeltaDeg, 0.0f, 30.0f);
-        cfg.standingContactDeadband = std::clamp(cfg.standingContactDeadband, 0.0f, 10.0f);
-        cfg.standingContactGainDegPerUnit = std::clamp(cfg.standingContactGainDegPerUnit, 0.0f, 10.0f);
-        cfg.standingContactMaxStepDeg = std::clamp(cfg.standingContactMaxStepDeg, 0.0f, 15.0f);
-        cfg.standingContactMaxIterations = std::clamp<std::uint32_t>(cfg.standingContactMaxIterations, 1, 12);
-        cfg.standingContactProbeDelayMs = std::clamp<std::uint32_t>(cfg.standingContactProbeDelayMs, 16, 500);
-        cfg.standingSurfaceProbeDepth = std::clamp(cfg.standingSurfaceProbeDepth, 2.0f, 40.0f);
-        cfg.standingSurfaceRayStartOffset = std::clamp(cfg.standingSurfaceRayStartOffset, 0.0f, 4.0f);
-        cfg.standingSurfaceHandClearance = std::clamp(cfg.standingSurfaceHandClearance, 0.0f, 5.0f);
-        cfg.standingSurfaceMinNormalZ = std::clamp(cfg.standingSurfaceMinNormalZ, 0.0f, 1.0f);
         cfg.standingSurfaceMaxPairHeightDelta = std::clamp(cfg.standingSurfaceMaxPairHeightDelta, 0.5f, 20.0f);
-        cfg.standingContactMinObservedMove = std::clamp(cfg.standingContactMinObservedMove, 0.01f, 5.0f);
-        cfg.standingContactPropagationRetryMs = std::clamp<std::uint32_t>(cfg.standingContactPropagationRetryMs, 16, 500);
-        cfg.standingContactMaxPropagationWaits = std::clamp<std::uint32_t>(cfg.standingContactMaxPropagationWaits, 1, 20);
         cfg.standingContactHotSwapSettleMs = std::clamp<std::uint32_t>(cfg.standingContactHotSwapSettleMs, 0, 1000);
-        cfg.contactSurfaceProbeDelayMs = std::clamp<std::uint32_t>(cfg.contactSurfaceProbeDelayMs, 50, 1000);
         cfg.contactSurfaceRayStartAbove = std::clamp(cfg.contactSurfaceRayStartAbove, 2.0f, 40.0f);
         cfg.contactSurfaceRayDepthBelow = std::clamp(cfg.contactSurfaceRayDepthBelow, 10.0f, 80.0f);
         cfg.contactSurfaceGridRadius = std::clamp(cfg.contactSurfaceGridRadius, 1.0f, 15.0f);
@@ -124,18 +175,11 @@ namespace TMS::RMHeelFix
         cfg.contactSurfaceStandingMinFootClearance = std::clamp(cfg.contactSurfaceStandingMinFootClearance, 0.0f, 60.0f);
         cfg.contactSurfaceStandingMinDrop = std::clamp(cfg.contactSurfaceStandingMinDrop, -30.0f, 20.0f);
         cfg.contactSurfaceStandingMaxDrop = std::clamp(cfg.contactSurfaceStandingMaxDrop, 5.0f, 60.0f);
-        cfg.contactSurfaceSeatMinDrop = std::clamp(cfg.contactSurfaceSeatMinDrop, 0.0f, 30.0f);
-        cfg.contactSurfaceSeatMaxDrop = std::clamp(cfg.contactSurfaceSeatMaxDrop, 10.0f, 60.0f);
         if (cfg.contactSurfaceStandingMaxDrop < cfg.contactSurfaceStandingMinDrop) {
             std::swap(cfg.contactSurfaceStandingMaxDrop, cfg.contactSurfaceStandingMinDrop);
         }
-        if (cfg.contactSurfaceSeatMaxDrop < cfg.contactSurfaceSeatMinDrop) {
-            std::swap(cfg.contactSurfaceSeatMaxDrop, cfg.contactSurfaceSeatMinDrop);
-        }
         cfg.npcTransformRefreshCooldownMs = std::clamp<std::uint32_t>(cfg.npcTransformRefreshCooldownMs, 50, 1000);
         cfg.npcStablePoseVerifyDelayMs = std::clamp<std::uint32_t>(cfg.npcStablePoseVerifyDelayMs, 25, 250);
-        cfg.standingLeanRootReapplyRatio = std::clamp(cfg.standingLeanRootReapplyRatio, 0.0f, 2.0f);
-        cfg.standingLeanMaxRootReapply = std::clamp(cfg.standingLeanMaxRootReapply, 0.0f, 30.0f);
         cfg.standingLeanFootLiftRatio = std::clamp(cfg.standingLeanFootLiftRatio, 0.0f, 1.5f);
         cfg.standingLeanMaxFootLift = std::clamp(cfg.standingLeanMaxFootLift, 0.0f, 30.0f);
         cfg.recheckCountFootwear = std::max<std::uint32_t>(1, cfg.recheckCountFootwear);
@@ -144,6 +188,21 @@ namespace TMS::RMHeelFix
         cfg.tickIntervalMs = std::clamp<std::uint32_t>(cfg.tickIntervalMs, 8, 100);
         cfg.stateKeepAliveMs = std::max<std::uint32_t>(1000, cfg.stateKeepAliveMs);
         return cfg;
+    }
+
+    bool Config::SaveMasterEnabled(bool enabled)
+    {
+        return SaveBoolSetting("bEnabled", enabled);
+    }
+
+    bool Config::SaveLogEnabled(bool enabled)
+    {
+        return SaveBoolSetting("bEnableLog", enabled);
+    }
+
+    bool Config::SaveDebugLog(bool enabled)
+    {
+        return SaveBoolSetting("bDebugLog", enabled);
     }
 
 }

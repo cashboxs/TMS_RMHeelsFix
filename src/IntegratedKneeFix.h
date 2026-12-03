@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 cashboxs (original project material only)
+// Dynamic RM Heel Fix. GPLv3 Section 7 terms: see ADDITIONAL_TERMS.md.
+// Third-party material retains its own terms; see THIRD_PARTY_NOTICES.md.
+
 #pragma once
 
 #include "Config.h"
@@ -13,6 +18,8 @@ namespace TMS::RMHeelFix
         static IntegratedKneeFix& GetSingleton();
 
         bool Initialize(const Config& config);
+        void SetRuntimeEnabled(bool enabled);
+        [[nodiscard]] bool IsRuntimeEnabled() const noexcept { return runtimeEnabled_.load(std::memory_order_acquire); }
         void OnPostLoadGame();
 
         RE::BSEventNotifyControl ProcessEvent(
@@ -57,12 +64,13 @@ namespace TMS::RMHeelFix
         static bool ReadLocalEulerDegrees(RE::Actor* actor, const char* nodeName, RE::NiPoint3& outDegrees);
 
         Config config_{};
+        std::atomic_bool runtimeEnabled_{ true };
         SKEE::INiTransformInterface* niTransform_{ nullptr };
         SKEE::IActorUpdateManager* actorUpdateManager_{ nullptr };
         std::unordered_map<RE::FormID, KneeState> states_;
         std::unordered_set<std::uint32_t> ostimThreads_;
+        bool ostimThreadFallbackActive_{ false };
         bool ostimLegacyActive_{ false };
-        bool ostimThreadModEventsSeen_{ false };
         std::uint32_t sexLabClassicActiveCount_{ 0 };
         std::uint32_t sexLabHookActiveCount_{ 0 };
         bool sexLabClassicSeen_{ false };
@@ -79,5 +87,8 @@ namespace TMS::RMHeelFix
         bool adultEventSinkRegistered_{ false };
         std::uint64_t scanGeneration_{ 0 };
         TimePoint nextActorScan_{};
+        TimePoint nextSKEERetry_{};
+        TimePoint skeeRetryDeadline_{};
+        std::uint32_t skeeRetryAttempts_{ 0 };
     };
 }

@@ -1,6 +1,11 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 cashboxs (original project material only)
+// Dynamic RM Heel Fix. GPLv3 Section 7 terms: see ADDITIONAL_TERMS.md.
+// Third-party material retains its own terms; see THIRD_PARTY_NOTICES.md.
+
 #pragma once
 
 namespace TMS::RMHeelFix
 {
-    bool InitializeLogger(bool debugLog);
+    void SetLoggerState(bool logEnabled, bool debugLog);
 }

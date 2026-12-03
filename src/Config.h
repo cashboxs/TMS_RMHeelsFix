@@ -1,12 +1,21 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 cashboxs (original project material only)
+// Dynamic RM Heel Fix. GPLv3 Section 7 terms: see ADDITIONAL_TERMS.md.
+// Third-party material retains its own terms; see THIRD_PARTY_NOTICES.md.
+
 #pragma once
 
 namespace TMS::RMHeelFix
 {
     struct Config
     {
+        bool enabled{ true };
         bool enablePlayer{ true };
         bool enableNPCs{ true };
+        bool logEnabled{ true };
         bool debugLog{ false };
+
+        bool verboseDebugLog{ false };
         bool logFurnitureAnimationEvents{ false };
         bool enableAdvancedSitting{ true };
         bool enablePoseProbe{ false };
@@ -49,49 +58,14 @@ namespace TMS::RMHeelFix
         float standingLeanMaxTorsoFromVerticalDeg{ 70.0f };
 
         bool enableStandingLeanWaistCompensation{ true };
-
-        float standingLeanWaistDropRatio{ 0.50f };
-        
-        float standingLeanHeightRatio{ 0.0f };
         float standingLeanMaxSpineDeltaDeg{ 30.0f };
         float standingLeanSpineSign{ -1.0f };
 
-        bool enableStandingHeightCompensation{ false };
-        std::uint32_t standingHeightNormalizeDelayMs{ 50 };  
-        float standingHeightNormalizeDeadband{ 0.75f };
-        float standingHeightNormalizeGainDegPerUnit{ 1.25f }; 
-        float standingHeightNormalizeMaxStepDeg{ 6.0f };      
-        std::uint32_t standingHeightSettleTimeoutMs{ 350 };
-        std::uint32_t standingHeightQuietSamples{ 2 };
-        float standingHeightQuietEpsilon{ 0.15f };
-        float standingHeightRootPropagationTolerance{ 0.20f }; 
-        float standingHeightCalibrationStepDeg{ 4.0f };
-        float standingHeightMinResponsePerDeg{ 0.10f };
-
-        float standingHeightReferenceScale{ 1.0f };
-        float standingHeightScaleDeadband{ 0.005f };
-        float standingHeightMaxDrop{ 16.0f }; 
-        float standingHeightMaxSpineDeltaDeg{ 18.0f };
-
-        bool enableStandingContactSolver{ false };
-        float standingContactDeadband{ 0.25f };
-        float standingContactGainDegPerUnit{ 1.25f };
-        float standingContactMaxStepDeg{ 4.0f };
-        std::uint32_t standingContactMaxIterations{ 4 };
-        std::uint32_t standingContactProbeDelayMs{ 80 };
-        bool enableStandingSurfaceContact{ false };
-        float standingSurfaceProbeDepth{ 14.0f };
-        float standingSurfaceRayStartOffset{ 0.75f };
-        float standingSurfaceHandClearance{ 1.50f };
-        float standingSurfaceMinNormalZ{ 0.45f };
         float standingSurfaceMaxPairHeightDelta{ 5.0f };
-        float standingContactMinObservedMove{ 0.12f };
-        std::uint32_t standingContactPropagationRetryMs{ 60 };
-        std::uint32_t standingContactMaxPropagationWaits{ 6 };
         std::uint32_t standingContactHotSwapSettleMs{ 220 };
 
+        bool carriageRootIsolationTest{ false };
         bool enableContactSurfaceProbe{ false };
-        std::uint32_t contactSurfaceProbeDelayMs{ 180 };
         float contactSurfaceRayStartAbove{ 18.0f };
         float contactSurfaceRayDepthBelow{ 40.0f };
         float contactSurfaceGridRadius{ 5.0f };
@@ -100,18 +74,13 @@ namespace TMS::RMHeelFix
         float contactSurfaceStandingMinFootClearance{ 20.0f };
         float contactSurfaceStandingMinDrop{ -12.0f };
         float contactSurfaceStandingMaxDrop{ 30.0f };
-        float contactSurfaceSeatMinDrop{ 7.0f };
-        float contactSurfaceSeatMaxDrop{ 38.0f };
 
         bool enableNPCTransformRefresh{ true };
 
         std::uint32_t npcTransformRefreshCooldownMs{ 150 };
-        
+
         std::uint32_t npcStablePoseVerifyDelayMs{ 50 };
 
-        bool enableStandingLeanRootReapply{ false };
-        float standingLeanRootReapplyRatio{ 1.0f };
-        float standingLeanMaxRootReapply{ 12.0f };
         bool enableStandingLeanFootLift{ false };
         float standingLeanFootLiftRatio{ 1.0f };
         float standingLeanMaxFootLift{ 12.0f };
@@ -123,5 +92,8 @@ namespace TMS::RMHeelFix
         std::uint32_t stateKeepAliveMs{ 2500 };
 
         static Config Load();
+        static bool SaveMasterEnabled(bool enabled);
+        static bool SaveLogEnabled(bool enabled);
+        static bool SaveDebugLog(bool enabled);
     };
 }

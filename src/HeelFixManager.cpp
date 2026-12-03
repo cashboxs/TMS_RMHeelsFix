@@ -1,5 +1,12 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 cashboxs (original project material only)
+// Dynamic RM Heel Fix. GPLv3 Section 7 terms: see ADDITIONAL_TERMS.md.
+// Third-party material retains its own terms; see THIRD_PARTY_NOTICES.md.
+
 #include "PCH.h"
 #include "HeelFixManager.h"
+#include "SEPostAnimationProbe.h"
+#include "StandingSurfaceProbePolicy.h"
 
 namespace TMS::RMHeelFix
 {
@@ -37,6 +44,13 @@ namespace TMS::RMHeelFix
         constexpr float kEpsilon = 0.001f;
         constexpr float kRadToDeg = 57.29577951308232f;
         constexpr float kDegToRad = 0.017453292519943295f;
+        constexpr auto kStandingSpineBlendDuration = std::chrono::milliseconds(450);
+
+        constexpr RE::FormID kObservedCarriagePassengerBase = 0x00103445;
+        constexpr auto kCarriageProbeInterval = std::chrono::milliseconds(250);
+        constexpr auto kCarriageProbeEnterInterval = std::chrono::milliseconds(100);
+        constexpr float kStandingSpineBlendTargetTolerance = 0.05f;
+        constexpr float kStandingSpineBlendWriteTolerance = 0.01f;
 
         constexpr std::uint32_t kNPCVisualMaxAttempts = 4;
         constexpr auto kNPCVisualInitialDelay = std::chrono::milliseconds(35);
@@ -48,6 +62,43 @@ namespace TMS::RMHeelFix
         constexpr float kNPCPoseSettleAngleToleranceDeg = 1.25f;
         constexpr float kNPCPoseSettlePositionTolerance = 0.85f;
         constexpr auto kNPCChainHoldSecondDelay = std::chrono::milliseconds(100);
+
+        bool IsMenuLiveUpdateReason(std::string_view reason)
+        {
+            return reason == "menu-race-standing" || reason == "menu-race-sitting";
+        }
+
+        bool IsHighFrequencyPlayerCorrectionReason(std::string_view reason)
+        {
+            return reason == "heel-reconcile-change";
+        }
+
+        bool IsStableFurnitureState(RE::Actor* actor, std::uint32_t rawSit)
+        {
+            return actor &&
+                   !actor->IsOnMount() &&
+                   static_cast<bool>(actor->GetOccupiedFurniture()) &&
+                   (rawSit == 3u || rawSit == 7u);
+        }
+
+        bool ReservePlayerSeatedLegsForPostAnimation(RE::Actor* actor, bool sittingIK)
+        {
+            return actor && actor->IsPlayerRef() && sittingIK &&
+                   SEPostAnimationProbe::GetSingleton().IsInstalled();
+        }
+
+        bool IsCoreVisualRootReason(std::string_view reason)
+        {
+
+            return reason.find("postload") != std::string_view::npos ||
+                   reason.find("Furniture ENTER") != std::string_view::npos ||
+                   reason.find("Furniture EXIT") != std::string_view::npos ||
+                   reason.find("exit-state-4") != std::string_view::npos ||
+                   reason.find("furniture-event-exit") != std::string_view::npos ||
+                   reason == "apply-sitstate-3" ||
+                   reason == "remove-sitstate-0" ||
+                   reason.find("heel-hot-swap") != std::string_view::npos;
+        }
 
         float AsinDegrees(float value)
         {
@@ -102,11 +153,17 @@ namespace TMS::RMHeelFix
     bool HeelFixManager::Initialize(const Config& config)
     {
         config_ = config;
+        carriageRootIsolationRequested_.store(config.carriageRootIsolationTest, std::memory_order_release);
+        runtimeEnabled_.store(config.enabled, std::memory_order_release);
         RaceCalibrationStore::Initialize();
 
         const bool skeeReady = AcquireRaceMenu();
         if (!skeeReady) {
-            spdlog::warn("RaceMenu/SKEE interface is not ready during startup; will retry after load");
+            spdlog::warn("RaceMenu/SKEE interface is not ready during startup; enabling bounded late retry");
+            raceMenuRetryPending_ = true;
+            nextRaceMenuRetry_ = Clock::now() + std::chrono::milliseconds(500);
+            raceMenuRetryDeadline_ = Clock::now() + std::chrono::seconds(15);
+            raceMenuRetryAttempts_ = 0;
         }
 
         RegisterEventSinks();
@@ -116,10 +173,24 @@ namespace TMS::RMHeelFix
             spdlog::info("Registered RaceMenu ArmorAddon attachment observer");
         }
         StartTicker();
+        if (raceMenuRetryPending_) {
+            Wake();
+        }
 
         spdlog::info(
-            "Native heel fix initialized: player={} npcs={} npcHeelGated=true npcSameCellOnly=true "
-            "racePresets=vanilla+vampire-bridge thirdPartyRace=unsupported advancedSitting={} standingLean={} legIK={} stateProbe={}ms",
+            "StandingPoseBlend: player-only standing-lean Spine transition={}ms; "
+            "Smoothstep; exit=atomic; NPC/KneeFix=unchanged",
+            kStandingSpineBlendDuration.count());
+
+        spdlog::info(
+            "Carriage diagnostic: base={:08X} player-only debug-samples=on-debug rootIsolationRequested={} "
+            "latch=next-enter policy=existing-furniture-exit-restore",
+            kObservedCarriagePassengerBase, config.carriageRootIsolationTest);
+
+        spdlog::info(
+            "Native heel fix initialized: master={} player={} npcs={} npcHeelGated=true npcSameCellOnly=true "
+            "racePresets=vanilla+vampire-bridge+custom-plugin-local-ID thirdPartyRace=independent-preset advancedSitting={} standingLean={} legIK={} stateProbe={}ms",
+            runtimeEnabled_.load(std::memory_order_acquire),
             config_.enablePlayer,
             config_.enableNPCs,
             config_.enableAdvancedSitting,
@@ -129,37 +200,125 @@ namespace TMS::RMHeelFix
         return true;
     }
 
-    RaceCalibration HeelFixManager::GetCurrentPlayerRaceCalibration() const
+    void HeelFixManager::SetRuntimeEnabled(bool enabled)
     {
-        return RaceCalibrationStore::Get(RE::PlayerCharacter::GetSingleton());
-    }
-
-    void HeelFixManager::SetStandingLeanManualHeightScale(float value)
-    {
-        value = std::clamp(value, 0.80f, 1.20f);
-        auto* player = RE::PlayerCharacter::GetSingleton();
-        const auto family = ResolveVanillaRaceFamily(player);
-        if (!player || family == VanillaRaceFamily::kUnsupported) {
+        const bool old = runtimeEnabled_.exchange(enabled, std::memory_order_acq_rel);
+        if (old == enabled) {
             return;
         }
 
-        const auto current = RaceCalibrationStore::Get(family);
+        if (!enabled) {
+            tickNeeded_.store(false, std::memory_order_release);
+            menuHeightReapplyQueued_.store(false, std::memory_order_release);
+            menuSittingReapplyQueued_.store(false, std::memory_order_release);
+            if (!niTransform_) {
+                AcquireRaceMenu();
+            }
+            std::uint32_t unresolvedTracked = 0;
+            std::uint32_t trackedCleaned = 0;
+            for (auto& [formID, state] : states_) {
+                if (auto* actor = RE::TESForm::LookupByID<RE::Actor>(formID)) {
+                    CleanupOurTransforms(actor, true);
+                    actor->RemoveAnimationGraphEventSink(this);
+                    ++trackedCleaned;
+                } else {
+                    ++unresolvedTracked;
+                }
+            }
+            states_.clear();
+
+            std::uint32_t liveSwept = 0;
+            if (auto* player = RE::PlayerCharacter::GetSingleton()) {
+                CleanupOurTransforms(player, true);
+                ++liveSwept;
+            }
+            if (auto* lists = RE::ProcessLists::GetSingleton()) {
+                lists->ForEachHighActor([&](RE::Actor* actorPtrNG) {
+                    if (!actorPtrNG) {
+                        return RE::BSContainer::ForEachResult::kContinue;
+                    }
+                    auto& actor = *actorPtrNG;
+                    if (!actor.IsPlayerRef()) {
+                        CleanupOurTransforms(std::addressof(actor), true);
+                        ++liveSwept;
+                    }
+                    return RE::BSContainer::ForEachResult::kContinue;
+                });
+            }
+            spdlog::info("MasterGate: HeelFixManager cleanup tracked={} liveSwept={} unresolvedTracked={}",
+                trackedCleaned, liveSwept, unresolvedTracked);
+            if (unresolvedTracked != 0 || !niTransform_) {
+                spdlog::warn("MasterGate: HeelFixManager cleanup cannot verify all historical RaceMenu entries "
+                    "(unresolvedTracked={}, skeeAvailable={}); unloaded actors are outside the live sweep",
+                    unresolvedTracked, niTransform_ != nullptr);
+            }
+            return;
+        }
+
+        spdlog::info("MasterGate: HeelFixManager ENABLED; rebuilding live state");
+        OnPostLoadGame();
+    }
+
+    bool HeelFixManager::HasActiveHeel(RE::Actor* actor) const
+    {
+        if (!runtimeEnabled_.load(std::memory_order_acquire) || !actor) {
+            return false;
+        }
+
+        if (!actor->GetWornArmor(RE::BGSBipedObjectForm::BipedObjectSlot::kFeet, false)) {
+            return false;
+        }
+        const auto it = states_.find(actor->GetFormID());
+        if (it != states_.end() && it->second.heelHeight > config_.minHeelHeight) {
+            return true;
+        }
+        const auto heel = ReadHeelHeight(actor);
+        return heel.has_value() && *heel > config_.minHeelHeight;
+    }
+
+    std::optional<float> HeelFixManager::GetActiveHeelHeight(RE::Actor* actor) const
+    {
+        if (!runtimeEnabled_.load(std::memory_order_acquire) || !actor) {
+            return std::nullopt;
+        }
+        if (!actor->GetWornArmor(RE::BGSBipedObjectForm::BipedObjectSlot::kFeet, false)) {
+            return std::nullopt;
+        }
+        const auto it = states_.find(actor->GetFormID());
+        if (it != states_.end() && it->second.heelHeight > config_.minHeelHeight) {
+            return it->second.heelHeight;
+        }
+        const auto heel = ReadHeelHeight(actor);
+        if (heel.has_value() && *heel > config_.minHeelHeight) {
+            return heel;
+        }
+        return std::nullopt;
+    }
+
+    void HeelFixManager::SetRaceStandingHeightScale(const RacePresetKey& key, float value)
+    {
+        if (!key.IsSupported() || !std::isfinite(value)) {
+            return;
+        }
+        value = std::clamp(value, 0.80f, 1.20f);
+
+        const auto current = RaceCalibrationStore::Get(key);
         const float old = current.standingHeightScale;
         if (std::abs(old - value) < 0.0005f) {
             return;
         }
-        RaceCalibrationStore::Set(family, value, current.sittingSeatOffset, false);
+        RaceCalibrationStore::Set(key, value, current.sittingSeatOffset, false);
         for (auto& [formID, state] : states_) {
             (void)formID;
-            if (state.raceFamily == family) {
+            if (formID != 0x00000014 && state.raceKey == key) {
                 state.raceStandingHeightScale = value;
             }
         }
 
-        if (config_.debugLog) {
-            spdlog::info(
-                "Race Standing calibration changed: race={} {:.3f} -> {:.3f}",
-                VanillaRaceFamilyName(family), old, value);
+        if (config_.debugLog && config_.verboseDebugLog) {
+            spdlog::debug(
+                "Race Standing calibration live: race={} {:.3f} -> {:.3f}",
+                RacePresetKeyLabel(key), old, value);
         }
 
         bool expected = false;
@@ -167,9 +326,9 @@ namespace TMS::RMHeelFix
             return;
         }
 
-        auto reapply = [this, family]() {
+        auto reapply = [this, key]() {
             for (auto& [formID, state] : states_) {
-                if (state.raceFamily != family ||
+                if (formID == 0x00000014 || state.raceKey != key ||
                     state.phase != FurniturePhase::kSeated ||
                     state.stableMode != StablePoseMode::kStandingLean ||
                     !state.hasBasePose) {
@@ -195,37 +354,30 @@ namespace TMS::RMHeelFix
         }
     }
 
-    float HeelFixManager::GetStandingLeanManualHeightScale() const
+    void HeelFixManager::SetRaceSittingSeatOffset(const RacePresetKey& key, float value)
     {
-        return GetCurrentPlayerRaceCalibration().standingHeightScale;
-    }
-
-    void HeelFixManager::SetSittingManualSeatOffset(float value)
-    {
-        value = std::clamp(value, -15.0f, 15.0f);
-        auto* player = RE::PlayerCharacter::GetSingleton();
-        const auto family = ResolveVanillaRaceFamily(player);
-        if (!player || family == VanillaRaceFamily::kUnsupported) {
+        if (!key.IsSupported() || !std::isfinite(value)) {
             return;
         }
+        value = std::clamp(value, -15.0f, 15.0f);
 
-        const auto current = RaceCalibrationStore::Get(family);
+        const auto current = RaceCalibrationStore::Get(key);
         const float old = current.sittingSeatOffset;
         if (std::abs(old - value) < 0.0005f) {
             return;
         }
-        RaceCalibrationStore::Set(family, current.standingHeightScale, value, false);
+        RaceCalibrationStore::Set(key, current.standingHeightScale, value, false);
         for (auto& [formID, state] : states_) {
             (void)formID;
-            if (state.raceFamily == family) {
+            if (formID != 0x14 && state.raceKey == key) {
                 state.raceSittingSeatOffset = value;
             }
         }
 
-        if (config_.debugLog) {
-            spdlog::info(
-                "Race Sitting calibration changed: race={} {:.3f} -> {:.3f}",
-                VanillaRaceFamilyName(family), old, value);
+        if (config_.debugLog && config_.verboseDebugLog) {
+            spdlog::debug(
+                "Race Sitting calibration live: race={} {:.3f} -> {:.3f}",
+                RacePresetKeyLabel(key), old, value);
         }
 
         bool expected = false;
@@ -233,9 +385,9 @@ namespace TMS::RMHeelFix
             return;
         }
 
-        auto reapply = [this, family]() {
+        auto reapply = [this, key]() {
             for (auto& [formID, state] : states_) {
-                if (state.raceFamily != family ||
+                if (formID == 0x14 || state.raceKey != key ||
                     state.phase != FurniturePhase::kSeated ||
                     state.stableMode != StablePoseMode::kSitting ||
                     !state.hasBasePose) {
@@ -261,21 +413,14 @@ namespace TMS::RMHeelFix
         }
     }
 
-    float HeelFixManager::GetSittingManualSeatOffset() const
+    bool HeelFixManager::SaveRaceCalibration(const RacePresetKey& key)
     {
-        return GetCurrentPlayerRaceCalibration().sittingSeatOffset;
-    }
-
-    bool HeelFixManager::SaveCurrentPlayerRaceCalibration()
-    {
-        auto* player = RE::PlayerCharacter::GetSingleton();
-        const auto family = ResolveVanillaRaceFamily(player);
-        if (!player || family == VanillaRaceFamily::kUnsupported) {
+        if (!key.IsSupported()) {
             return false;
         }
-        const auto calibration = RaceCalibrationStore::Get(family);
+        const auto calibration = RaceCalibrationStore::Get(key);
         if (!RaceCalibrationStore::Set(
-                family,
+                key,
                 calibration.standingHeightScale,
                 calibration.sittingSeatOffset,
                 true)) {
@@ -283,29 +428,18 @@ namespace TMS::RMHeelFix
         }
         spdlog::info(
             "Saved race preset '{}': Standing {:.3f}, Sitting {:.3f}",
-            VanillaRaceFamilyName(family), calibration.standingHeightScale, calibration.sittingSeatOffset);
+            RacePresetKeyLabel(key), calibration.standingHeightScale, calibration.sittingSeatOffset);
         return true;
     }
 
     bool HeelFixManager::ResetCurrentPlayerRaceCalibration()
     {
-        auto* player = RE::PlayerCharacter::GetSingleton();
-        const auto family = ResolveVanillaRaceFamily(player);
-        if (!player || family == VanillaRaceFamily::kUnsupported) {
+        const auto key = ResolveRacePresetKey(RE::PlayerCharacter::GetSingleton());
+        if (!key.IsSupported()) {
             return false;
         }
-        if (!RaceCalibrationStore::Reset(family, true)) {
-            return false;
-        }
-        for (auto& [formID, state] : states_) {
-            (void)formID;
-            if (state.raceFamily == family) {
-                state.raceStandingHeightScale = 1.0f;
-                state.raceSittingSeatOffset = 0.0f;
-            }
-        }
-        spdlog::info("Reset race preset '{}' to Standing 1.000, Sitting 0.000", VanillaRaceFamilyName(family));
-        return true;
+        SetRaceSittingSeatOffset(key, 0.0f);
+        return SaveRaceCalibration(key);
     }
 
     void HeelFixManager::SetAdultSceneSuspended(bool suspended)
@@ -349,6 +483,62 @@ namespace TMS::RMHeelFix
         return adultSceneSuspended_.load(std::memory_order_acquire);
     }
 
+    HeelFixManager::PlayerPoseOwner HeelFixManager::GetPlayerPoseOwner() const noexcept
+    {
+        if (!runtimeEnabled_.load(std::memory_order_acquire)) {
+            return PlayerPoseOwner::kNone;
+        }
+        constexpr RE::FormID kPlayerFormID = 0x14;
+        const auto it = states_.find(kPlayerFormID);
+        if (it == states_.end()) {
+            return PlayerPoseOwner::kNone;
+        }
+
+        const auto& state = it->second;
+
+        if (state.phase != FurniturePhase::kSeated && state.phase != FurniturePhase::kExiting) {
+            return PlayerPoseOwner::kNone;
+        }
+
+        switch (state.stableMode) {
+        case StablePoseMode::kSitting:
+            return PlayerPoseOwner::kSeated;
+        case StablePoseMode::kStandingWork:
+        case StablePoseMode::kStandingLean:
+            return PlayerPoseOwner::kStanding;
+        default:
+            return PlayerPoseOwner::kNone;
+        }
+    }
+
+    bool HeelFixManager::IsPlayerSittingSeatReady() const noexcept
+    {
+        const auto it = states_.find(0x14);
+        return it != states_.end() && !it->second.sittingEquipPending && !it->second.sittingSeatPending && !it->second.sittingPelvisBlend.active;
+    }
+
+    std::optional<float> HeelFixManager::PlayerSittingEquipmentEffort() const noexcept
+    {
+        if (!runtimeEnabled_.load(std::memory_order_acquire)) return std::nullopt;
+        const auto it = states_.find(0x14);
+        if (it == states_.end() || !it->second.sittingEquipPending) return std::nullopt;
+        return it->second.sittingEquipEffort;
+    }
+
+    bool HeelFixManager::ShouldCancelPlayerHeelRootForCurrentPose() const noexcept
+    {
+
+        constexpr RE::FormID kPlayerFormID = 0x14;
+        const auto it = states_.find(kPlayerFormID);
+        if (it != states_.end() && it->second.carriageProbeSession &&
+            it->second.carriageRootIsolationSession &&
+            (it->second.phase == FurniturePhase::kSeated ||
+             it->second.phase == FurniturePhase::kExiting)) {
+            return false;
+        }
+        return GetPlayerPoseOwner() == PlayerPoseOwner::kSeated;
+    }
+
     void HeelFixManager::SuspendHeelLayerForAdultScene()
     {
 
@@ -379,7 +569,11 @@ namespace TMS::RMHeelFix
 
         if (config_.enableNPCs) {
             if (auto* lists = RE::ProcessLists::GetSingleton()) {
-                lists->ForEachHighActor([&](RE::Actor& actor) {
+                lists->ForEachHighActor([&](RE::Actor* actorPtrNG) {
+                    if (!actorPtrNG) {
+                        return RE::BSContainer::ForEachResult::kContinue;
+                    }
+                    auto& actor = *actorPtrNG;
                     auto* actorPtr = std::addressof(actor);
                     if (actorPtr->IsPlayerRef() || !ShouldManage(actorPtr)) {
                         return RE::BSContainer::ForEachResult::kContinue;
@@ -460,11 +654,16 @@ namespace TMS::RMHeelFix
 
     void HeelFixManager::Wake()
     {
-        tickNeeded_.store(true, std::memory_order_release);
+        if (runtimeEnabled_.load(std::memory_order_acquire)) {
+            tickNeeded_.store(true, std::memory_order_release);
+        }
     }
 
     bool HeelFixManager::ShouldManage(RE::Actor* actor) const
     {
+        if (!runtimeEnabled_.load(std::memory_order_acquire)) {
+            return false;
+        }
         if (adultSceneSuspended_.load(std::memory_order_acquire)) {
             return false;
         }
@@ -513,10 +712,10 @@ namespace TMS::RMHeelFix
             niTransform_->HasNodeTransformPosition(actor, false, female, kPelvisNode, kOurKey) ||
             niTransform_->HasNodeTransformPosition(actor, false, female, kLeftFootEndpointNode, kOurKey) ||
             niTransform_->HasNodeTransformPosition(actor, false, female, kRightFootEndpointNode, kOurKey) ||
-            
+
             niTransform_->HasNodeTransformPosition(actor, false, female, kLegacyLeftFootControlNode, kOurKey) ||
             niTransform_->HasNodeTransformPosition(actor, false, female, kLegacyRightFootControlNode, kOurKey) ||
-            
+
             niTransform_->HasNodeTransformPosition(actor, false, female, kLeftFootNode, kOurKey) ||
             niTransform_->HasNodeTransformPosition(actor, false, female, kRightFootNode, kOurKey)) {
             return true;
@@ -533,6 +732,36 @@ namespace TMS::RMHeelFix
             }
         }
         return false;
+    }
+
+    bool HeelFixManager::IsRootVisualOffsetOutOfSync(RE::Actor* actor, float* delta) const
+    {
+        if (!niTransform_ || !actor || !actor->Get3D()) {
+            return false;
+        }
+        auto* rootNode = actor->Get3D()->GetObjectByName(RE::BSFixedString(kRootNode));
+        if (!rootNode) {
+            return false;
+        }
+        const bool female = IsFemale(actor);
+        const bool hasInternal = niTransform_->HasNodeTransformPosition(
+            actor, false, female, kRootNode, kRaceMenuInternalKey);
+
+        if (!hasInternal) {
+            return false;
+        }
+        const float internal = niTransform_->GetNodeTransformPosition(
+            actor, false, female, kRootNode, kRaceMenuInternalKey).z;
+        const bool hasOurs = niTransform_->HasNodeTransformPosition(
+            actor, false, female, kRootNode, kOurKey);
+        const float ours = hasOurs ? niTransform_->GetNodeTransformPosition(
+            actor, false, female, kRootNode, kOurKey).z : 0.0f;
+        const float difference = rootNode->local.translate.z - (internal + ours);
+        if (delta) {
+            *delta = difference;
+        }
+
+        return std::isfinite(difference) && std::abs(difference) > kNPCVisualRootTolerance;
     }
 
     const char* HeelFixManager::PhaseName(FurniturePhase phase)
@@ -573,7 +802,7 @@ namespace TMS::RMHeelFix
 
         actor->RemoveAnimationGraphEventSink(this);
         const bool added = actor->AddAnimationGraphEventSink(this);
-        if (config_.debugLog && actor->IsPlayerRef()) {
+        if (config_.debugLog && config_.verboseDebugLog && actor->IsPlayerRef()) {
             spdlog::debug("Animation sink refresh {:08X}: added={}", actor->GetFormID(), added);
         }
     }
@@ -581,34 +810,32 @@ namespace TMS::RMHeelFix
     void HeelFixManager::RefreshRaceCalibration(RE::Actor* actor, ActorState& state, bool logChange)
     {
         if (!actor) {
-            state.raceFamily = VanillaRaceFamily::kUnsupported;
+            state.raceKey = {};
             state.raceStandingHeightScale = 1.0f;
             state.raceSittingSeatOffset = 0.0f;
             return;
         }
 
-        const auto oldFamily = state.raceFamily;
-        const auto family = ResolveVanillaRaceFamily(actor);
+        const auto oldKey = state.raceKey;
+        const auto key = ResolveRacePresetKey(actor);
 
-        const auto calibration = RaceCalibrationStore::Get(family);
-        state.raceFamily = family;
-        state.raceStandingHeightScale = calibration.supported ? calibration.standingHeightScale : 1.0f;
-        state.raceSittingSeatOffset = calibration.supported ? calibration.sittingSeatOffset : 0.0f;
+        const auto calibration = RaceCalibrationStore::Get(key);
+        state.raceKey = key;
+        state.raceStandingHeightScale = !actor->IsPlayerRef() && calibration.supported ? calibration.standingHeightScale : 1.0f;
+        state.raceSittingSeatOffset = !actor->IsPlayerRef() && calibration.supported ? calibration.sittingSeatOffset : 0.0f;
 
-        if (logChange && oldFamily != family) {
+        if (logChange && oldKey != key) {
             if (actor->IsPlayerRef()) {
                 spdlog::info(
-                    "Current race: {} | Applied preset: {} | Standing={:.3f} Sitting={:.3f}",
+                    "Current race: {} | NPC preset: {} | Player Standing=automatic Sitting=automatic",
                     CurrentRaceDisplayName(actor->GetRace()),
-                    calibration.supported ? VanillaRaceFamilyName(family) : "Safe Default",
-                    state.raceStandingHeightScale,
-                    state.raceSittingSeatOffset);
-            } else if (config_.debugLog) {
+                    calibration.supported ? RacePresetKeyLabel(key) : "Safe Default");
+            } else if (config_.debugLog && config_.verboseDebugLog) {
                 spdlog::debug(
                     "NPC race preset {:08X}: currentRace={} appliedPreset={} Standing={:.3f} Sitting={:.3f}",
                     actor->GetFormID(),
                     CurrentRaceDisplayName(actor->GetRace()),
-                    calibration.supported ? VanillaRaceFamilyName(family) : "Safe Default",
+                    calibration.supported ? RacePresetKeyLabel(key) : "Safe Default",
                     state.raceStandingHeightScale,
                     state.raceSittingSeatOffset);
             }
@@ -697,7 +924,7 @@ namespace TMS::RMHeelFix
 
         auto& state = GetOrCreateState(actor);
         state.heelHeight = *heel;
-        if (config_.debugLog) {
+        if (config_.debugLog && config_.verboseDebugLog) {
             spdlog::debug(
                 "NPCAdmission {:08X}: heel={:.3f} reason={}",
                 state.formID,
@@ -714,7 +941,10 @@ namespace TMS::RMHeelFix
         }
 
         niTransform_->UpdateNodeAllTransforms(actor);
-        if (config_.debugLog && actor->IsPlayerRef()) {
+        const bool logRefresh =
+            config_.debugLog && actor->IsPlayerRef() &&
+            (config_.verboseDebugLog || reason.find("postload") != std::string_view::npos);
+        if (logRefresh) {
             const auto heel = ReadHeelHeight(actor);
             if (heel) {
                 spdlog::debug("RM full refresh {:08X} [{}]: internal={:.3f}", state.formID, reason, *heel);
@@ -731,17 +961,24 @@ namespace TMS::RMHeelFix
             return;
         }
 
-        LogVisualRoot(actor, state, std::string(reason) + "-before");
+        if (config_.debugLog && config_.verboseDebugLog) {
+            LogVisualRoot(actor, state, std::string(reason) + "-before");
+        }
         const auto female = IsFemale(actor);
         niTransform_->UpdateNodeTransforms(actor, false, female, kRootNode);
 
         niTransform_->UpdateNodeTransforms(actor, false, female, kPelvisNode);
-        LogVisualRoot(actor, state, std::string(reason) + "-after");
+        if (config_.debugLog && config_.verboseDebugLog) {
+            LogVisualRoot(actor, state, std::string(reason) + "-after");
+        }
     }
 
     void HeelFixManager::LogVisualRoot(RE::Actor* actor, const ActorState& state, std::string_view reason) const
     {
         if (!config_.debugLog || !actor || !actor->IsPlayerRef()) {
+            return;
+        }
+        if (!config_.verboseDebugLog && !IsCoreVisualRootReason(reason)) {
             return;
         }
 
@@ -762,8 +999,6 @@ namespace TMS::RMHeelFix
         std::optional<float> internal;
         std::optional<float> ours;
 
-         
-         
         if (niTransform_) {
             if (niTransform_->HasNodeTransformPosition(actor, false, female, kRootNode, kRaceMenuInternalKey)) {
                 internal = niTransform_->GetNodeTransformPosition(actor, false, female, kRootNode, kRaceMenuInternalKey).z;
@@ -920,138 +1155,22 @@ namespace TMS::RMHeelFix
             pelvisValid ? thirdPerson->translation.z - pelvisZ : 0.0f);
     }
 
-    void HeelFixManager::ScheduleStandingContactProbe(ActorState& state, std::string_view reason)
-    {
-        const bool standingMode =
-            state.stableMode == StablePoseMode::kStandingLean ||
-            state.stableMode == StablePoseMode::kStandingWork;
-        const bool hasHandTarget =
-            state.hasBasePose &&
-            (state.basePose.leftHand.valid || state.basePose.rightHand.valid);
-        const bool manualStandingHeightActive =
-            config_.enableStandingLeanWaistCompensation;
-        const bool heightNormalizeWanted =
-            config_.enableStandingHeightCompensation &&
-            !manualStandingHeightActive &&
-            state.formID == 0x00000014 &&
-            state.stableMode == StablePoseMode::kStandingLean &&
-            !state.standingHeightNormalizeApplied;
-        const bool runtimeSolveWanted = heightNormalizeWanted || (
-            config_.enableStandingContactSolver &&
-            state.formID == 0x00000014 &&
-            state.stableMode == StablePoseMode::kStandingLean &&
-            state.contactSolveIteration < config_.standingContactMaxIterations);
-        const bool diagnosticWanted = config_.debugLog && config_.enablePoseProbe &&
-            (!config_.poseProbePlayerOnly || state.formID == 0x00000014);
-
-        if (!standingMode || !hasHandTarget || (!runtimeSolveWanted && !diagnosticWanted)) {
-            return;
-        }
-
-        if (!state.contactProbePending) {
-            const auto now = Clock::now();
-            const auto probeDelay = heightNormalizeWanted ?
-                config_.standingHeightNormalizeDelayMs : config_.standingContactProbeDelayMs;
-            if (heightNormalizeWanted && state.standingHeightStageStartedAt == TimePoint{}) {
-                state.standingHeightStageStartedAt = now;
-            }
-            auto probeAt = now + std::chrono::milliseconds(probeDelay);
-            if (state.contactSettleUntil > probeAt) {
-                probeAt = state.contactSettleUntil;
-            }
-            state.contactProbePending = true;
-            state.contactProbeAt = probeAt;
-            state.contactProbeReason.assign(reason.begin(), reason.end());
-            state.keepAliveUntil = std::max(
-                state.keepAliveUntil,
-                state.contactProbeAt + std::chrono::milliseconds(450));
-            Wake();
-        }
-    }
-
-    HeelFixManager::SurfaceProbeResult HeelFixManager::ProbeSurfaceBelowHand(
-        RE::Actor* actor,
-        const PosePoint& hand) const
-    {
-        SurfaceProbeResult result{};
-        if (!config_.enableStandingSurfaceContact || !actor || !hand.valid) {
-            return result;
-        }
-
-        auto* controller = actor->GetCharController();
-        auto* tes = RE::TES::GetSingleton();
-        if (!controller || !tes) {
-            return result;
-        }
-
-        const float havokPerGameUnit = RE::bhkWorld::GetWorldScaleInverse();
-        const float startOffset = config_.standingSurfaceRayStartOffset;
-        const float rayDistance = startOffset + config_.standingSurfaceProbeDepth;
-
-        std::uint32_t collisionFilterInfo{};
-        controller->GetCollisionFilterInfo(collisionFilterInfo);
-
-        RE::bhkPickData pickData{};
-        pickData.rayInput.from = RE::hkVector4{
-            hand.x * havokPerGameUnit,
-            hand.y * havokPerGameUnit,
-            (hand.z + startOffset) * havokPerGameUnit,
-            0.0f
-        };
-        pickData.rayInput.to = RE::hkVector4{
-            hand.x * havokPerGameUnit,
-            hand.y * havokPerGameUnit,
-            (hand.z - config_.standingSurfaceProbeDepth) * havokPerGameUnit,
-            0.0f
-        };
-        pickData.rayInput.filterInfo = collisionFilterInfo;
-        tes->Pick(pickData);
-
-        if (!pickData.rayOutput.rootCollidable) {
-            return result;
-        }
-
-        const float fraction = std::clamp(pickData.rayOutput.hitFraction, 0.0f, 1.0f);
-        const float surfaceZ = hand.z + startOffset - rayDistance * fraction;
-        const float drop = hand.z - surfaceZ;
-        const float normalZ = pickData.rayOutput.normal.Dot3(
-            RE::hkVector4{ 0.0f, 0.0f, 1.0f, 0.0f });
-
-        if (normalZ < config_.standingSurfaceMinNormalZ ||
-            drop < 0.0f ||
-            drop > config_.standingSurfaceProbeDepth) {
-            return result;
-        }
-
-        result.surfaceZ = surfaceZ;
-        result.targetZ = surfaceZ + config_.standingSurfaceHandClearance;
-        result.drop = drop;
-        result.normalZ = normalZ;
-        result.valid = true;
-        return result;
-    }
-
     void HeelFixManager::ScheduleContactSurfaceProbe(ActorState& state)
     {
-        if (!config_.debugLog || !config_.enableContactSurfaceProbe ||
-            state.contactSurfaceProbeLogged || state.contactSurfaceProbePending) {
+        const bool solve = config_.enableStandingLeanSolver &&
+            config_.enableAdvancedSitting && state.stableMode == StablePoseMode::kStandingLean;
+        const bool diagnostic = config_.debugLog && config_.enableContactSurfaceProbe;
+        if (state.formID != 0x00000014 || state.standingSpineBlendActive ||
+            state.contactSurfaceProbeLogged || state.contactSurfaceProbePending ||
+            (!solve && !diagnostic) || state.phase != FurniturePhase::kSeated ||
+            state.heelHeight <= config_.minHeelHeight || !state.solved.valid ||
+            (state.stableMode != StablePoseMode::kStandingLean && state.stableMode != StablePoseMode::kStandingWork)) {
             return;
         }
-
-        const bool supportedMode =
-            state.stableMode == StablePoseMode::kSitting ||
-            state.stableMode == StablePoseMode::kStandingLean ||
-            state.stableMode == StablePoseMode::kStandingWork;
-        if (!supportedMode) {
-            return;
-        }
-
+        const auto now = Clock::now();
         state.contactSurfaceProbePending = true;
-        state.contactSurfaceProbeAt = Clock::now() +
-            std::chrono::milliseconds(config_.contactSurfaceProbeDelayMs);
-        state.keepAliveUntil = std::max(
-            state.keepAliveUntil,
-            state.contactSurfaceProbeAt + std::chrono::milliseconds(300));
+        state.contactSurfaceProbeAt = std::max(now + std::chrono::milliseconds(350), state.contactSettleUntil);
+        state.keepAliveUntil = std::max(state.keepAliveUntil, state.contactSurfaceProbeAt + std::chrono::milliseconds(300));
         Wake();
     }
 
@@ -1067,7 +1186,8 @@ namespace TMS::RMHeelFix
         ContactSurfaceResult result{};
         result.anchor = anchor;
         result.rayCount = static_cast<std::uint32_t>(rayAnchors.size());
-        if (!config_.debugLog || !config_.enableContactSurfaceProbe || !actor || !anchor.valid || rayAnchors.empty()) {
+        const bool solve = label == "standing-lean";
+        if ((!solve && (!config_.debugLog || !config_.enableContactSurfaceProbe)) || !actor || !anchor.valid || rayAnchors.empty()) {
             return result;
         }
 
@@ -1080,13 +1200,13 @@ namespace TMS::RMHeelFix
             return result;
         }
 
-        std::uint32_t collisionFilterInfo{};
-        controller->GetCollisionFilterInfo(collisionFilterInfo);
-        const float havokPerGameUnit = RE::bhkWorld::GetWorldScaleInverse();
+        const float havokPerGameUnit = RE::bhkWorld::GetWorldScale();
         const float startAbove = config_.contactSurfaceRayStartAbove;
         const float depthBelow = config_.contactSurfaceRayDepthBelow;
-        const float rayDistance = startAbove + depthBelow;
         const RE::hkVector4 up{ 0.0f, 0.0f, 1.0f, 0.0f };
+        if (!std::isfinite(havokPerGameUnit) || havokPerGameUnit <= 0.0f) {
+            return result;
+        }
 
         std::vector<ContactSurfaceSample> samples;
         samples.reserve(rayAnchors.size());
@@ -1099,39 +1219,78 @@ namespace TMS::RMHeelFix
             sample.anchorZ = rayAnchor.z;
             sample.origin = { rayAnchor.x, rayAnchor.y, rayAnchor.z + startAbove, true };
             sample.end = { rayAnchor.x, rayAnchor.y, rayAnchor.z - depthBelow, true };
-
-            RE::bhkPickData pickData{};
-            pickData.rayInput.from = RE::hkVector4{
-                sample.origin.x * havokPerGameUnit,
-                sample.origin.y * havokPerGameUnit,
-                sample.origin.z * havokPerGameUnit,
-                0.0f
-            };
-            pickData.rayInput.to = RE::hkVector4{
-                sample.end.x * havokPerGameUnit,
-                sample.end.y * havokPerGameUnit,
-                sample.end.z * havokPerGameUnit,
-                0.0f
-            };
-            pickData.rayInput.filterInfo = collisionFilterInfo;
-            tes->Pick(pickData);
-
-            sample.rawHit = !!pickData.rayOutput.rootCollidable;
-            if (!sample.rawHit) {
-                sample.rejectReason = "no-hit";
+            StandingSurfaceProbe::Result search{};
+            if (std::isfinite(rayAnchor.x) && std::isfinite(rayAnchor.y)) {
+                auto cast = [&](float fromZ, float toZ) {
+                    StandingSurfaceProbe::Hit hit{};
+                    RE::bhkPickData pick{};
+                    pick.rayInput.from = RE::hkVector4{ rayAnchor.x * havokPerGameUnit,
+                        rayAnchor.y * havokPerGameUnit, fromZ * havokPerGameUnit, 0.0f };
+                    pick.rayInput.to = RE::hkVector4{ rayAnchor.x * havokPerGameUnit,
+                        rayAnchor.y * havokPerGameUnit, toZ * havokPerGameUnit, 0.0f };
+                    pick.rayInput.filterInfo.filter = static_cast<std::uint32_t>(RE::COL_LAYER::kLOS);
+                    tes->Pick(pick);
+                    const auto* collidable = pick.rayOutput.rootCollidable;
+                    if (!collidable) {
+                        return hit;
+                    }
+                    const float f = pick.rayOutput.hitFraction;
+                    if (!std::isfinite(f) || f < 0.0f || f > 1.0f) {
+                        hit.malformed = true;
+                        return hit;
+                    }
+                    hit.z = fromZ + (toZ - fromZ) * f;
+                    hit.normalZ = pick.rayOutput.normal.Dot3(up);
+                    const auto layer = collidable->GetCollisionLayer();
+                    hit.layer = static_cast<int>(layer);
+                    using L = RE::COL_LAYER;
+                    switch (layer) {
+                    case L::kBiped: case L::kCharController: case L::kDeadBip: case L::kBipedNoCC:
+                    case L::kClutter: case L::kWeapon: case L::kDebrisSmall: case L::kDebrisLarge:
+                    case L::kTransparent: case L::kTransparentSmallAnim: case L::kTrigger:
+                        hit.ignored = true;
+                        break;
+                    default:
+                        break;
+                    }
+                    if (auto* ref = RE::TESHavokUtilities::FindCollidableRef(*collidable)) {
+                        hit.refID = ref->GetFormID();
+                        if (auto* base = ref->GetObjectReference()) {
+                            hit.baseID = base->GetFormID();
+                        }
+                        hit.ignored = hit.ignored || ref->Is(RE::FormType::ActorCharacter);
+                    }
+                    hit.valid = true;
+                    if (config_.debugLog && config_.verboseDebugLog) {
+                        spdlog::debug(
+                            "StandingSurfaceCast {:08X} [{}] #{}: direction={} from={:.3f} to={:.3f} "
+                            "hitZ={:.3f} normalZ={:.3f} layer={} ref={:08X} base={:08X} ignored={}",
+                            actor->GetFormID(), label, i, fromZ > toZ ? "down" : "up", fromZ, toZ,
+                            hit.z, hit.normalZ, hit.layer, hit.refID, hit.baseID, hit.ignored);
+                    }
+                    return hit;
+                };
+                search = StandingSurfaceProbe::Find(rayAnchor.z, sample.origin.z, sample.end.z,
+                    std::max(0.0f, -minDrop), cast);
+                sample.rawHit = search.hit.valid;
+                sample.rejectReason = search.reason;
+                if (sample.rawHit) {
+                    sample.hit = { rayAnchor.x, rayAnchor.y, search.hit.z, true };
+                    sample.normalZ = search.hit.normalZ;
+                }
             } else {
+                sample.rejectReason = "invalid-anchor";
+            }
+            if (sample.rawHit) {
                 ++result.rawHitCount;
-                const float fraction = std::clamp(pickData.rayOutput.hitFraction, 0.0f, 1.0f);
-                const float hitZ = sample.origin.z - rayDistance * fraction;
-                sample.hit = { rayAnchor.x, rayAnchor.y, hitZ, true };
-                sample.drop = rayAnchor.z - hitZ;
-                sample.normalZ = pickData.rayOutput.normal.Dot3(up);
-
-                if (sample.normalZ < config_.contactSurfaceMinNormalZ) {
+                sample.drop = rayAnchor.z - sample.hit.z;
+                if (!std::isfinite(sample.hit.z) || !std::isfinite(sample.normalZ)) {
+                    sample.rejectReason = "non-finite";
+                } else if (sample.normalZ < config_.contactSurfaceMinNormalZ) {
                     sample.rejectReason = "normal";
                 } else if (sample.drop < minDrop || sample.drop > maxDrop) {
                     sample.rejectReason = "drop-window";
-                } else if (hitZ < minSurfaceZ) {
+                } else if (sample.hit.z < minSurfaceZ) {
                     sample.rejectReason = "below-foot-gate";
                 } else {
                     sample.accepted = true;
@@ -1145,18 +1304,18 @@ namespace TMS::RMHeelFix
                 acceptedIndices.push_back(i);
             }
 
-            spdlog::debug(
-                "ContactSurfaceRay {:08X} [{}] #{}: anchor=({:.3f},{:.3f},{:.3f}) rayZ=({:.3f}->{:.3f}) rawHit={} "
-                "hitZ={:.3f} drop={:.3f} normalZ={:.3f} accepted={} reject={}",
-                actor->GetFormID(), label, i,
-                rayAnchor.x, rayAnchor.y, rayAnchor.z,
-                sample.origin.z, sample.end.z,
-                sample.rawHit,
-                sample.hit.valid ? sample.hit.z : 0.0f,
-                sample.drop,
-                sample.normalZ,
-                sample.accepted,
-                sample.rejectReason);
+            if (config_.debugLog && config_.verboseDebugLog) {
+                spdlog::debug(
+                    "ContactSurfaceRay {:08X} [{}] #{}: anchor=({:.3f},{:.3f},{:.3f}) rayZ=({:.3f}->{:.3f}) rawHit={} "
+                    "hitZ={:.3f} drop={:.3f} normalZ={:.3f} accepted={} reject={} casts={} skipped={} overhangs={} "
+                    "ref={:08X} base={:08X} layer={}",
+                    actor->GetFormID(), label, i,
+                    rayAnchor.x, rayAnchor.y, rayAnchor.z,
+                    sample.origin.z, sample.end.z, sample.rawHit,
+                    sample.hit.valid ? sample.hit.z : 0.0f,
+                    sample.drop, sample.normalZ, sample.accepted, sample.rejectReason,
+                    search.casts, search.skipped, search.overhangs, search.hit.refID, search.hit.baseID, search.hit.layer);
+            }
         }
 
         if (acceptedIndices.empty()) {
@@ -1208,6 +1367,7 @@ namespace TMS::RMHeelFix
         result.maxZ = -std::numeric_limits<float>::max();
         for (std::size_t pos = bestBegin; pos <= bestEnd; ++pos) {
             const auto& hit = samples[acceptedIndices[pos]].hit;
+            result.supportPoints.push_back(hit);
             meanX += hit.x;
             meanY += hit.y;
             meanZ += hit.z;
@@ -1222,6 +1382,7 @@ namespace TMS::RMHeelFix
 
         float slopeX = 0.0f;
         float slopeY = 0.0f;
+        bool planeFit = false;
         if (bestCount >= 3) {
             float sxx = 0.0f;
             float syy = 0.0f;
@@ -1243,6 +1404,7 @@ namespace TMS::RMHeelFix
             if (std::abs(determinant) > 1.0e-4f) {
                 slopeX = (sxz * syy - syz * sxy) / determinant;
                 slopeY = (syz * sxx - sxz * sxy) / determinant;
+                planeFit = std::isfinite(slopeX) && std::isfinite(slopeY);
             }
         }
 
@@ -1257,7 +1419,8 @@ namespace TMS::RMHeelFix
         const float purity = clusterCountF / static_cast<float>(std::max<std::uint32_t>(1, result.acceptedCount));
         const float coverage = clusterCountF / static_cast<float>(std::max<std::uint32_t>(1, result.rayCount));
         result.confidence = std::clamp(0.65f * purity + 0.35f * coverage, 0.0f, 1.0f);
-        result.valid = bestCount >= 3 && result.normalZ >= config_.contactSurfaceMinNormalZ;
+        result.valid = bestCount >= 3 && result.normalZ >= config_.contactSurfaceMinNormalZ &&
+            (planeFit && std::isfinite(result.planeZAtAnchor));
 
         spdlog::debug(
             "ContactSurfaceScan {:08X} [{}]: rays={} rawHits={} accepted={} cluster={} valid={} "
@@ -1274,164 +1437,129 @@ namespace TMS::RMHeelFix
     void HeelFixManager::RunContactSurfaceProbe(RE::Actor* actor, ActorState& state)
     {
         state.contactSurfaceProbePending = false;
-        if (!config_.debugLog || !config_.enableContactSurfaceProbe || !actor || !actor->IsPlayerRef() ||
-            state.contactSurfaceProbeLogged) {
+        const bool solve = config_.enableStandingLeanSolver &&
+            config_.enableAdvancedSitting && state.stableMode == StablePoseMode::kStandingLean;
+        const bool diagnostic = config_.debugLog && config_.enableContactSurfaceProbe;
+        if ((!solve && !diagnostic) || !actor || !actor->IsPlayerRef() || !niTransform_ ||
+            state.contactSurfaceProbeLogged || state.phase != FurniturePhase::kSeated ||
+            !IsStableFurnitureState(actor, ReadRawSitSleepState(actor).value_or(0)) ||
+            ReadRawSitSleepState(actor).value_or(0) != 3 || state.heelHeight <= config_.minHeelHeight ||
+            !state.solved.valid || (state.stableMode != StablePoseMode::kStandingLean &&
+            state.stableMode != StablePoseMode::kStandingWork)) {
             return;
         }
-
-        const PoseSnapshot pose = CapturePose(actor);
-        if (!pose.valid) {
-            spdlog::debug(
-                "ContactSurfaceResult {:08X}: mode={} valid=false reason=pose-invalid",
-                state.formID, StableModeName(state.stableMode));
-            state.contactSurfaceProbeLogged = true;
-            return;
-        }
-
-        auto meanFootZ = [&]() -> std::optional<float> {
-            float sum = 0.0f;
-            std::uint32_t count = 0;
-            if (pose.left.ankle.valid) {
-                sum += pose.left.ankle.z;
-                ++count;
-            }
-            if (pose.right.ankle.valid) {
-                sum += pose.right.ankle.z;
-                ++count;
-            }
-            if (count == 0) {
-                return std::nullopt;
-            }
-            return sum / static_cast<float>(count);
-        };
-
-        const float r = config_.contactSurfaceGridRadius;
-        auto addGrid = [&](std::vector<PosePoint>& rays, const PosePoint& center) {
-            if (!center.valid) {
+        const auto now = Clock::now();
+        const unsigned stage = ++state.contactSurfaceProbeStage;
+        const bool female = IsFemale(actor);
+        const float current = state.solved.spine;
+        auto transition = [&](float target, bool finished, const char* reason) {
+            state.contactSurfaceProbeLogged = finished;
+            spdlog::debug("StandingSurfaceSolve {:08X}: stage={} from={:.3f} target={:.3f} finished={} reason={} bestError={:.3f} moves={}",
+                state.formID, stage, current, target, finished, reason,
+                state.standingSurfaceSolve.started ? state.standingSurfaceSolve.bestError : 0.0f,
+                state.standingSurfaceSolve.moves);
+            if (std::abs(target - current) < kStandingSpineBlendTargetTolerance) {
+                if (!finished) { state.contactSurfaceProbeLogged = true; }
                 return;
             }
-            rays.push_back(center);
-            rays.push_back({ center.x + r, center.y, center.z, true });
-            rays.push_back({ center.x - r, center.y, center.z, true });
-            rays.push_back({ center.x, center.y + r, center.z, true });
-            rays.push_back({ center.x, center.y - r, center.z, true });
+            state.solved.spine = target;
+            const bool hasSpine = niTransform_->HasNodeTransformRotation(actor, false, female, kSpineNode, kOurKey);
+            state.standingSpineBlendFrom = hasSpine ? niTransform_->GetNodeTransformRotation(
+                actor, false, female, kSpineNode, kOurKey).bank : 0.0f;
+            state.standingSpineBlendCurrent = state.standingSpineBlendFrom;
+            state.standingSpineBlendTarget = target * config_.standingLeanSpineSign;
+            state.standingSpineBlendStarted = true;
+            state.standingSpineBlendActive = true;
+            state.standingSpineBlendStartedAt = now;
+            state.keepAliveUntil = std::max(state.keepAliveUntil, now + kStandingSpineBlendDuration + std::chrono::milliseconds(450));
+            Wake();
         };
-
-        const auto footMean = meanFootZ();
-        if (state.stableMode == StablePoseMode::kSitting && pose.pelvis.valid) {
-            std::vector<PosePoint> rays;
-            rays.reserve(13);
-            addGrid(rays, pose.pelvis);
-            rays.push_back({ pose.pelvis.x + r, pose.pelvis.y + r, pose.pelvis.z, true });
-            rays.push_back({ pose.pelvis.x + r, pose.pelvis.y - r, pose.pelvis.z, true });
-            rays.push_back({ pose.pelvis.x - r, pose.pelvis.y + r, pose.pelvis.z, true });
-            rays.push_back({ pose.pelvis.x - r, pose.pelvis.y - r, pose.pelvis.z, true });
-            rays.push_back({ pose.pelvis.x + 2.0f * r, pose.pelvis.y, pose.pelvis.z, true });
-            rays.push_back({ pose.pelvis.x - 2.0f * r, pose.pelvis.y, pose.pelvis.z, true });
-            rays.push_back({ pose.pelvis.x, pose.pelvis.y + 2.0f * r, pose.pelvis.z, true });
-            rays.push_back({ pose.pelvis.x, pose.pelvis.y - 2.0f * r, pose.pelvis.z, true });
-
-            const float minSurfaceZ = pose.pelvis.z - config_.contactSurfaceSeatMaxDrop;
-            const auto result = ScanContactSurface(
-                actor,
-                pose.pelvis,
-                rays,
-                config_.contactSurfaceSeatMinDrop,
-                config_.contactSurfaceSeatMaxDrop,
-                minSurfaceZ,
-                "seat");
-
-            const float pelvisToSeat = result.valid ? pose.pelvis.z - result.planeZAtAnchor : 0.0f;
-            spdlog::debug(
-                "SeatSurfaceResult {:08X}: furnitureRef={:08X} furnitureBase={:08X} heel={:.3f} scale={:.4f} "
-                "pelvis=({:.3f},{:.3f},{:.3f}) meanFootZ={:.3f} surfaceValid={} seatPlaneZ={:.3f} "
-                "pelvisToSeat={:.3f} planeNormal=({:.4f},{:.4f},{:.4f}) samples={}/{} confidence={:.3f} policy=probe-only",
-                state.formID, state.furnitureRefID, state.furnitureBaseID,
-                state.heelHeight, state.heelParentWorldScale,
-                pose.pelvis.x, pose.pelvis.y, pose.pelvis.z,
-                footMean.value_or(0.0f),
-                result.valid, result.planeZAtAnchor, pelvisToSeat,
-                result.normalX, result.normalY, result.normalZ,
-                result.clusterCount, result.rayCount, result.confidence);
-            state.contactSurfaceProbeLogged = true;
+        auto fail = [&](const char* reason) {
+            if (solve) {
+                transition(0.0f, true, reason);
+            } else {
+                transition(current, true, reason);
+            }
+        };
+        const auto pose = CapturePose(actor);
+        const auto finitePoint = [](const PosePoint& p) {
+            return p.valid && std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
+        };
+        if (!pose.valid || !finitePoint(pose.leftHand) || !finitePoint(pose.rightHand) ||
+            !finitePoint(pose.left.ankle) || !finitePoint(pose.right.ankle)) {
+            fail("missing-pose-anchors");
             return;
         }
-
-        if ((state.stableMode == StablePoseMode::kStandingLean || state.stableMode == StablePoseMode::kStandingWork) &&
-            (pose.leftHand.valid || pose.rightHand.valid)) {
-            PosePoint handCenter{};
-            std::uint32_t handCount = 0;
-            if (pose.leftHand.valid) {
-                handCenter.x += pose.leftHand.x;
-                handCenter.y += pose.leftHand.y;
-                handCenter.z += pose.leftHand.z;
-                ++handCount;
-            }
-            if (pose.rightHand.valid) {
-                handCenter.x += pose.rightHand.x;
-                handCenter.y += pose.rightHand.y;
-                handCenter.z += pose.rightHand.z;
-                ++handCount;
-            }
-            if (handCount > 0) {
-                const float inv = 1.0f / static_cast<float>(handCount);
-                handCenter.x *= inv;
-                handCenter.y *= inv;
-                handCenter.z *= inv;
-                handCenter.valid = true;
-            }
-
-            std::vector<PosePoint> rays;
-            rays.reserve(15);
-            addGrid(rays, pose.leftHand);
-            addGrid(rays, pose.rightHand);
-            addGrid(rays, handCenter);
-
-            const float minSurfaceZ = footMean ?
-                *footMean + config_.contactSurfaceStandingMinFootClearance :
-                handCenter.z - config_.contactSurfaceStandingMaxDrop;
-            const auto result = ScanContactSurface(
-                actor,
-                handCenter,
-                rays,
-                config_.contactSurfaceStandingMinDrop,
-                config_.contactSurfaceStandingMaxDrop,
-                minSurfaceZ,
-                state.stableMode == StablePoseMode::kStandingLean ? "standing-lean" : "standing-work");
-
-            auto planeZAt = [&](const PosePoint& point) -> float {
-                if (!result.valid || !point.valid || std::abs(result.normalZ) <= kEpsilon) {
-                    return 0.0f;
-                }
-                return result.planeZAtAnchor -
-                    (result.normalX * (point.x - result.anchor.x) +
-                     result.normalY * (point.y - result.anchor.y)) / result.normalZ;
-            };
-            const float leftPlaneZ = planeZAt(pose.leftHand);
-            const float rightPlaneZ = planeZAt(pose.rightHand);
-            const float leftGap = result.valid && pose.leftHand.valid ? pose.leftHand.z - leftPlaneZ : 0.0f;
-            const float rightGap = result.valid && pose.rightHand.valid ? pose.rightHand.z - rightPlaneZ : 0.0f;
-
-            spdlog::debug(
-                "StandingSurfaceResult {:08X}: mode={} furnitureRef={:08X} furnitureBase={:08X} heel={:.3f} scale={:.4f} "
-                "handCenter=({:.3f},{:.3f},{:.3f}) meanFootZ={:.3f} surfaceValid={} planeZCenter={:.3f} "
-                "Lgap={:.3f} Rgap={:.3f} planeNormal=({:.4f},{:.4f},{:.4f}) samples={}/{} confidence={:.3f} policy=probe-only",
-                state.formID, StableModeName(state.stableMode), state.furnitureRefID, state.furnitureBaseID,
-                state.heelHeight, state.heelParentWorldScale,
-                handCenter.x, handCenter.y, handCenter.z,
-                footMean.value_or(0.0f),
-                result.valid, result.planeZAtAnchor,
-                leftGap, rightGap,
-                result.normalX, result.normalY, result.normalZ,
-                result.clusterCount, result.rayCount, result.confidence);
-            state.contactSurfaceProbeLogged = true;
+        if (solve && (!config_.enableStandingLeanWaistCompensation ||
+            std::abs(config_.standingLeanSpineSign) < 0.99f ||
+            !actor->Get3D() || !actor->Get3D()->GetObjectByName(RE::BSFixedString(kSpineNode)))) {
+            fail("spine-unavailable");
             return;
         }
-
-        spdlog::debug(
-            "ContactSurfaceResult {:08X}: mode={} valid=false reason=unsupported-mode-or-missing-anchor",
-            state.formID, StableModeName(state.stableMode));
-        state.contactSurfaceProbeLogged = true;
+        const PosePoint handCenter{ (pose.leftHand.x + pose.rightHand.x) * 0.5f,
+            (pose.leftHand.y + pose.rightHand.y) * 0.5f,
+            (pose.leftHand.z + pose.rightHand.z) * 0.5f, true };
+        const float footMean = (pose.left.ankle.z + pose.right.ankle.z) * 0.5f;
+        const float r = config_.contactSurfaceGridRadius;
+        std::vector<PosePoint> rays;
+        rays.reserve(15);
+        auto add = [&](PosePoint p) {
+            if (std::none_of(rays.begin(), rays.end(), [&](const PosePoint& q) {
+                return std::abs(p.x - q.x) < 0.05f && std::abs(p.y - q.y) < 0.05f;
+            })) { rays.push_back(p); }
+        };
+        auto grid = [&](const PosePoint& p) {
+            add(p);
+            add({p.x + r, p.y, p.z, true}); add({p.x - r, p.y, p.z, true});
+            add({p.x, p.y + r, p.z, true}); add({p.x, p.y - r, p.z, true});
+        };
+        grid(pose.leftHand); grid(pose.rightHand); grid(handCenter);
+        const auto result = ScanContactSurface(actor, handCenter, rays,
+            config_.contactSurfaceStandingMinDrop, config_.contactSurfaceStandingMaxDrop,
+            footMean + config_.contactSurfaceStandingMinFootClearance,
+            state.stableMode == StablePoseMode::kStandingLean ? "standing-lean" : "standing-work");
+        const auto planeZAt = [](const ContactSurfaceResult& surface, const PosePoint& point) {
+            return surface.planeZAtAnchor - (surface.normalX * (point.x - surface.anchor.x) +
+                surface.normalY * (point.y - surface.anchor.y)) / surface.normalZ;
+        };
+        const bool planeValid = result.valid && std::isfinite(result.planeZAtAnchor) &&
+            std::isfinite(result.normalZ) && result.normalZ >= 0.85f;
+        const float leftGap = planeValid ? pose.leftHand.z - planeZAt(result, pose.leftHand) : 0.0f;
+        const float rightGap = planeValid ? pose.rightHand.z - planeZAt(result, pose.rightHand) : 0.0f;
+        auto supported = [&](const PosePoint& hand) {
+            unsigned count = 0;
+            for (const auto& p : result.supportPoints) {
+                const float dx = p.x - hand.x, dy = p.y - hand.y;
+                if (dx*dx + dy*dy <= (r + 0.1f)*(r + 0.1f)) { ++count; }
+            }
+            return count >= 2;
+        };
+        const bool usable = planeValid && result.confidence >= 0.80f && result.clusterCount >= 6 &&
+            supported(pose.leftHand) && supported(pose.rightHand) &&
+            std::isfinite(leftGap) && std::isfinite(rightGap) &&
+            std::abs(leftGap - rightGap) <= config_.standingSurfaceMaxPairHeightDelta;
+        const float clearance = StandingSurfaceSolve::kTargetHandGap;
+        const float error = std::min(leftGap, rightGap) - clearance;
+        spdlog::debug("StandingSurfaceResult {:08X}: stage={} furnitureRef={:08X} furnitureBase={:08X} heel={:.3f} scale={:.4f} "
+            "surfaceValid={} usable={} planeZCenter={:.3f} Lgap={:.3f} Rgap={:.3f} targetGap={:.3f} error={:.3f} "
+            "samples={}/{} confidence={:.3f} spine={:.3f} policy={}", state.formID, stage,
+            state.furnitureRefID, state.furnitureBaseID, state.heelHeight, state.heelParentWorldScale,
+            planeValid, usable, result.planeZAtAnchor, leftGap, rightGap, clearance, error,
+            result.clusterCount, result.rayCount, result.confidence, current, solve ? "surface-solve" : "probe-only");
+        if (!solve) { state.contactSurfaceProbeLogged = true; return; }
+        if (!usable) { fail("surface-unreliable"); return; }
+        if (state.standingSurfaceSolve.started) {
+            const auto& ref = state.standingSurfaceReference;
+            const float normalDot = ref.normalX*result.normalX + ref.normalY*result.normalY + ref.normalZ*result.normalZ;
+            if (normalDot < 0.98f || std::abs(planeZAt(ref, handCenter) - result.planeZAtAnchor) > 1.0f) {
+                fail("surface-changed"); return;
+            }
+        } else {
+            state.standingSurfaceReference = result;
+        }
+        const auto decision = StandingSurfaceSolve::Next(state.standingSurfaceSolve, current, error,
+            config_.standingLeanMaxSpineDeltaDeg);
+        transition(decision.angle, decision.finished, decision.reason);
     }
 
     void HeelFixManager::RequestNPCTransformRefresh(
@@ -1455,7 +1583,7 @@ namespace TMS::RMHeelFix
         state.nextNPCTransformRefreshAllowed =
             now + std::chrono::milliseconds(config_.npcTransformRefreshCooldownMs);
 
-        if (config_.debugLog) {
+        if (config_.debugLog && config_.verboseDebugLog) {
             spdlog::debug(
                 "NPCTransformRefresh {:08X} [{}]: queued AddTransformUpdate",
                 state.formID,
@@ -1489,7 +1617,7 @@ namespace TMS::RMHeelFix
         const ActorState& state,
         std::string_view reason) const
     {
-        if (!config_.debugLog || !actor || actor->IsPlayerRef() || !niTransform_) {
+        if (!config_.debugLog || !config_.verboseDebugLog || !actor || actor->IsPlayerRef() || !niTransform_) {
             return;
         }
 
@@ -1544,7 +1672,7 @@ namespace TMS::RMHeelFix
         const ActorState& state,
         std::string_view reason) const
     {
-        if (!config_.debugLog || !actor || actor->IsPlayerRef() || !niTransform_ || !actor->Get3D()) {
+        if (!config_.debugLog || !config_.verboseDebugLog || !actor || actor->IsPlayerRef() || !niTransform_ || !actor->Get3D()) {
             return;
         }
 
@@ -1623,6 +1751,13 @@ namespace TMS::RMHeelFix
         }
 
         if (actor->IsPlayerRef()) {
+            if (sitting && state.carriageProbeSession && state.carriageRootIsolationSession) {
+                if (logDecision && config_.debugLog) {
+                    spdlog::debug("CarriageProbe ROOT_BYPASS {:08X} [{}]: original={:.3f} applied=0.000 "
+                        "postAnimRootCancel=off scope=player-carriage-session", state.formID, reason, legacyCorrection);
+                }
+                return 0.0f;
+            }
             return legacyCorrection;
         }
 
@@ -1894,700 +2029,6 @@ namespace TMS::RMHeelFix
 
         LogNPCChainProbe(actor, state, "hold-160ms");
         state.npcChainHoldProbeStage = 0;
-    }
-
-    void HeelFixManager::LogStandingContactProbe(RE::Actor* actor, ActorState& state)
-    {
-        state.contactProbePending = false;
-
-        if (!actor || state.phase != FurniturePhase::kSeated ||
-            (state.stableMode != StablePoseMode::kStandingLean &&
-             state.stableMode != StablePoseMode::kStandingWork) ||
-            !state.hasBasePose) {
-            state.contactProbeReason.clear();
-            state.contactAwaitingPropagation = false;
-            return;
-        }
-
-        const PoseSnapshot live = CapturePose(actor);
-
-        auto distancePoints = [](const PosePoint& a, const PosePoint& b) -> float {
-            if (!a.valid || !b.valid) {
-                return 0.0f;
-            }
-            const float dx = a.x - b.x;
-            const float dy = a.y - b.y;
-            const float dz = a.z - b.z;
-            return std::sqrt(dx * dx + dy * dy + dz * dz);
-        };
-
-        auto delta = [](const PosePoint& current, const PosePoint& target) -> PosePoint {
-            if (!current.valid || !target.valid) {
-                return {};
-            }
-            return {
-                current.x - target.x,
-                current.y - target.y,
-                current.z - target.z,
-                true
-            };
-        };
-
-        const auto leftDelta = delta(live.leftHand, state.basePose.leftHand);
-        const auto rightDelta = delta(live.rightHand, state.basePose.rightHand);
-        const float leftDistance = distancePoints(live.leftHand, state.basePose.leftHand);
-        const float rightDistance = distancePoints(live.rightHand, state.basePose.rightHand);
-
-        auto leftSurface = ProbeSurfaceBelowHand(actor, live.leftHand);
-        auto rightSurface = ProbeSurfaceBelowHand(actor, live.rightHand);
-        if (leftSurface.valid && rightSurface.valid &&
-            std::abs(leftSurface.surfaceZ - rightSurface.surfaceZ) > config_.standingSurfaceMaxPairHeightDelta) {
-            
-            if (leftSurface.drop <= rightSurface.drop) {
-                rightSurface.valid = false;
-            } else {
-                leftSurface.valid = false;
-            }
-        }
-
-        float meanLiveZ = 0.0f;
-        std::uint32_t liveCount = 0;
-        if (live.leftHand.valid) {
-            meanLiveZ += live.leftHand.z;
-            ++liveCount;
-        }
-        if (live.rightHand.valid) {
-            meanLiveZ += live.rightHand.z;
-            ++liveCount;
-        }
-        if (liveCount > 0) {
-            meanLiveZ /= static_cast<float>(liveCount);
-        }
-
-        const bool useSurface = leftSurface.valid || rightSurface.valid;
-        float meanDZ = 0.0f;
-        float meanDistance = 0.0f;
-        std::uint32_t count = 0;
-        if (useSurface) {
-            if (leftSurface.valid && live.leftHand.valid) {
-                meanDZ += live.leftHand.z - leftSurface.targetZ;
-                meanDistance += std::abs(live.leftHand.z - leftSurface.targetZ);
-                ++count;
-            }
-            if (rightSurface.valid && live.rightHand.valid) {
-                meanDZ += live.rightHand.z - rightSurface.targetZ;
-                meanDistance += std::abs(live.rightHand.z - rightSurface.targetZ);
-                ++count;
-            }
-        } else {
-            if (leftDelta.valid) {
-                meanDZ += leftDelta.z;
-                meanDistance += leftDistance;
-                ++count;
-            }
-            if (rightDelta.valid) {
-                meanDZ += rightDelta.z;
-                meanDistance += rightDistance;
-                ++count;
-            }
-        }
-        if (count > 0) {
-            meanDZ /= static_cast<float>(count);
-            meanDistance /= static_cast<float>(count);
-        }
-
-        state.contactLastMeanDZ = meanDZ;
-        state.contactLastMeanDistance = meanDistance;
-
-        const bool shouldLog = config_.debugLog && config_.enablePoseProbe &&
-            (!config_.poseProbePlayerOnly || actor->IsPlayerRef());
-        if (shouldLog) {
-            spdlog::debug(
-                "StandingContactProbe {:08X} [{}]: mode={} heel={:.3f} root={:.3f} spineSolve={:.3f} iter={} source={} "
-                "L target=({:.3f},{:.3f},{:.3f}) live=({:.3f},{:.3f},{:.3f}) delta=({:.3f},{:.3f},{:.3f}) dist={:.3f} valid={} | "
-                "R target=({:.3f},{:.3f},{:.3f}) live=({:.3f},{:.3f},{:.3f}) delta=({:.3f},{:.3f},{:.3f}) dist={:.3f} valid={} | "
-                "meanDZ={:.3f} meanDist={:.3f}",
-                state.formID,
-                state.contactProbeReason,
-                StableModeName(state.stableMode),
-                state.heelHeight,
-                state.solved.root,
-                state.solved.spine,
-                state.contactSolveIteration,
-                useSurface ? "surface" : "animation",
-                state.basePose.leftHand.x, state.basePose.leftHand.y, state.basePose.leftHand.z,
-                live.leftHand.x, live.leftHand.y, live.leftHand.z,
-                leftDelta.x, leftDelta.y, leftDelta.z,
-                leftDistance,
-                leftDelta.valid,
-                state.basePose.rightHand.x, state.basePose.rightHand.y, state.basePose.rightHand.z,
-                live.rightHand.x, live.rightHand.y, live.rightHand.z,
-                rightDelta.x, rightDelta.y, rightDelta.z,
-                rightDistance,
-                rightDelta.valid,
-                meanDZ,
-                meanDistance);
-            spdlog::debug(
-                "StandingSurfaceProbe {:08X}: L hit={} surfaceZ={:.3f} targetZ={:.3f} drop={:.3f} normalZ={:.3f} | "
-                "R hit={} surfaceZ={:.3f} targetZ={:.3f} drop={:.3f} normalZ={:.3f}",
-                state.formID,
-                leftSurface.valid, leftSurface.surfaceZ, leftSurface.targetZ, leftSurface.drop, leftSurface.normalZ,
-                rightSurface.valid, rightSurface.surfaceZ, rightSurface.targetZ, rightSurface.drop, rightSurface.normalZ);
-        }
-
-        if (config_.enableStandingHeightCompensation &&
-            !config_.enableStandingLeanWaistCompensation &&
-            state.formID == 0x00000014 &&
-            state.stableMode == StablePoseMode::kStandingLean &&
-            !state.standingHeightNormalizeApplied && liveCount > 0) {
-            const auto now = Clock::now();
-
-            auto meanHandZ = [](const PoseSnapshot& pose, std::uint32_t& outCount) -> float {
-                float z = 0.0f;
-                outCount = 0;
-                if (pose.leftHand.valid) {
-                    z += pose.leftHand.z;
-                    ++outCount;
-                }
-                if (pose.rightHand.valid) {
-                    z += pose.rightHand.z;
-                    ++outCount;
-                }
-                return outCount > 0 ? z / static_cast<float>(outCount) : 0.0f;
-            };
-            auto meanFootZ = [](const PoseSnapshot& pose, std::uint32_t& outCount) -> float {
-                float z = 0.0f;
-                outCount = 0;
-                if (pose.left.ankle.valid) {
-                    z += pose.left.ankle.z;
-                    ++outCount;
-                }
-                if (pose.right.ankle.valid) {
-                    z += pose.right.ankle.z;
-                    ++outCount;
-                }
-                return outCount > 0 ? z / static_cast<float>(outCount) : 0.0f;
-            };
-            auto scheduleHeightProbe = [&]() {
-                state.contactProbePending = true;
-                state.contactProbeAt = Clock::now() +
-                    std::chrono::milliseconds(config_.standingHeightNormalizeDelayMs);
-                state.keepAliveUntil = std::max(
-                    state.keepAliveUntil,
-                    state.contactProbeAt + std::chrono::milliseconds(450));
-                Wake();
-            };
-
-            std::uint32_t rawHandCount = 0;
-            std::uint32_t rawFootCount = 0;
-            const float rawHandMeanZ = meanHandZ(state.basePose, rawHandCount);
-            const float rawFootMeanZ = meanFootZ(state.basePose, rawFootCount);
-            const float liveHandMeanZ = meanLiveZ;
-
-            if (state.standingHeightStageStartedAt == TimePoint{}) {
-                state.standingHeightStageStartedAt = now;
-            }
-
-            const float quietDelta = state.standingHeightHasLastMeanHandZ ?
-                std::abs(liveHandMeanZ - state.standingHeightLastMeanHandZ) :
-                std::numeric_limits<float>::max();
-            if (state.standingHeightHasLastMeanHandZ &&
-                quietDelta <= config_.standingHeightQuietEpsilon) {
-                ++state.standingHeightQuietCount;
-            } else {
-                state.standingHeightQuietCount = 0;
-            }
-            state.standingHeightLastMeanHandZ = liveHandMeanZ;
-            state.standingHeightHasLastMeanHandZ = true;
-
-            const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                now - state.standingHeightStageStartedAt).count();
-            const bool timedOut = elapsedMs >= static_cast<std::int64_t>(config_.standingHeightSettleTimeoutMs);
-
-            if (state.standingHeightStage == 0) {
-                float actualRootLocal = 0.0f;
-                float expectedRootLocal = 0.0f;
-                float rootDelta = 0.0f;
-                bool hasRootNode = false;
-                bool hasInternal = false;
-                bool hasOurs = false;
-
-                if (niTransform_ && actor->Get3D()) {
-                    auto* rootNode = actor->Get3D()->GetObjectByName(RE::BSFixedString(kRootNode));
-                    hasRootNode = rootNode != nullptr;
-                    const auto female = IsFemale(actor);
-                    hasInternal = niTransform_->HasNodeTransformPosition(
-                        actor, false, female, kRootNode, kRaceMenuInternalKey);
-                    hasOurs = niTransform_->HasNodeTransformPosition(
-                        actor, false, female, kRootNode, kOurKey);
-                    const float internal = hasInternal ?
-                        niTransform_->GetNodeTransformPosition(
-                            actor, false, female, kRootNode, kRaceMenuInternalKey).z : 0.0f;
-                    const float ours = hasOurs ?
-                        niTransform_->GetNodeTransformPosition(
-                            actor, false, female, kRootNode, kOurKey).z : 0.0f;
-                    expectedRootLocal = internal + ours;
-                    if (rootNode) {
-                        actualRootLocal = rootNode->local.translate.z;
-                        rootDelta = actualRootLocal - expectedRootLocal;
-                    }
-                }
-
-                const bool rootKeySatisfied = hasOurs || std::abs(state.solved.root) <= kEpsilon;
-                const bool rootApplied = hasRootNode && hasInternal && rootKeySatisfied &&
-                    std::abs(rootDelta) <= config_.standingHeightRootPropagationTolerance;
-                const bool quiet = state.standingHeightQuietCount >= config_.standingHeightQuietSamples;
-
-                if (config_.debugLog) {
-                    spdlog::debug(
-                        "StandingHeightSettle {:08X} [{}]: phase=root elapsed={}ms rootApplied={} rootLocal={:.3f} expectedRootLocal={:.3f} rootDelta={:.3f} rootTol={:.3f} keys=internal:{} ours:{} handMean={:.3f} quietDelta={:.3f} quiet={}/{} timeout={}",
-                        state.formID,
-                        state.contactProbeReason,
-                        elapsedMs,
-                        rootApplied,
-                        actualRootLocal,
-                        expectedRootLocal,
-                        rootDelta,
-                        config_.standingHeightRootPropagationTolerance,
-                        hasInternal,
-                        hasOurs,
-                        liveHandMeanZ,
-                        state.standingHeightHasLastMeanHandZ ? quietDelta : 0.0f,
-                        state.standingHeightQuietCount,
-                        config_.standingHeightQuietSamples,
-                        timedOut);
-                }
-
-                if ((!rootApplied || !quiet) && !timedOut) {
-                    scheduleHeightProbe();
-                    return;
-                }
-
-                if (timedOut && !rootApplied) {
-                    state.standingHeightNormalizeApplied = true;
-                    if (config_.debugLog) {
-                        spdlog::debug(
-                            "StandingHeightSolve {:08X}: abort live-root timeout rootLocal={:.3f} expectedRootLocal={:.3f} delta={:.3f} keys=internal:{} ours:{}",
-                            state.formID,
-                            actualRootLocal,
-                            expectedRootLocal,
-                            rootDelta,
-                            hasInternal,
-                            hasOurs);
-                    }
-                    state.contactProbeReason.clear();
-                    return;
-                }
-
-                if (rawHandCount == 0 || rawFootCount == 0) {
-                    state.standingHeightNormalizeApplied = true;
-                    if (config_.debugLog) {
-                        spdlog::debug(
-                            "StandingHeightDiag {:08X}: abort missing raw hand/foot anchors handCount={} footCount={}",
-                            state.formID, rawHandCount, rawFootCount);
-                    }
-                    state.contactProbeReason.clear();
-                    return;
-                }
-
-                const float effectiveScale = std::abs(state.heelParentWorldScale) > kEpsilon ?
-                    std::abs(state.heelParentWorldScale) : 1.0f;
-                const float referenceScale = config_.standingHeightReferenceScale;
-                const float rawSpan = rawHandMeanZ - rawFootMeanZ;
-                const float canonicalSpan = rawSpan * (referenceScale / effectiveScale);
-                const float statureDelta = std::abs(effectiveScale - referenceScale) >
-                    config_.standingHeightScaleDeadband ? rawSpan - canonicalSpan : 0.0f;
-                const float observedLift = liveHandMeanZ - rawHandMeanZ;
-
-                state.standingHeightRawHandMeanZ = rawHandMeanZ;
-                state.standingHeightRawFootMeanZ = rawFootMeanZ;
-                state.standingHeightRawSpan = rawSpan;
-                state.standingHeightCanonicalSpan = canonicalSpan;
-                state.standingHeightStatureDelta = statureDelta;
-                state.standingHeightObservedLift = observedLift;
-                state.solved.standingHeightMeasuredDZ = observedLift;
-                state.solved.standingHeightStatureDelta = statureDelta;
-
-                if (statureDelta <= 0.0f) {
-                    state.standingHeightRequiredDrop = 0.0f;
-                    state.solved.standingHeightRequiredDrop = 0.0f;
-                    state.solved.spine = 0.0f;
-                    state.solved.standingHeightSpineDelta = 0.0f;
-                    state.standingHeightNormalizeApplied = true;
-                    if (config_.debugLog) {
-                        spdlog::debug(
-                            "StandingHeightSkip {:08X}: reason=at-or-below-reference scale={:.4f} reference={:.4f} rawSpan={:.3f} canonicalSpan={:.3f} statureDelta={:.3f} observedDZ={:.3f} policy=tall-only-downward",
-                            state.formID,
-                            effectiveScale,
-                            referenceScale,
-                            rawSpan,
-                            canonicalSpan,
-                            statureDelta,
-                            observedLift);
-                    }
-                    state.contactProbeReason.clear();
-                    return;
-                }
-
-                const float downwardError = std::clamp(
-                    observedLift + statureDelta,
-                    0.0f,
-                    config_.standingHeightMaxDrop);
-                state.standingHeightRequiredDrop = downwardError;
-                state.solved.standingHeightRequiredDrop = downwardError;
-
-                if (config_.debugLog) {
-                    spdlog::debug(
-                        "StandingHeightDiag {:08X} [{}]: rootApplied={} rootLocal={:.3f} expectedRootLocal={:.3f} scale={:.4f} reference={:.4f} rawHandZ={:.3f} rawFootZ={:.3f} rawSpan={:.3f} canonicalSpan={:.3f} statureDelta={:.3f} targetDZ={:.3f} liveHandZ={:.3f} observedDZ={:.3f} downwardError={:.3f} maxDrop={:.3f} policy=tall-only-downward",
-                        state.formID,
-                        timedOut ? "timeout" : "stable",
-                        rootApplied,
-                        actualRootLocal,
-                        expectedRootLocal,
-                        effectiveScale,
-                        referenceScale,
-                        rawHandMeanZ,
-                        rawFootMeanZ,
-                        rawSpan,
-                        canonicalSpan,
-                        statureDelta,
-                        -statureDelta,
-                        liveHandMeanZ,
-                        observedLift,
-                        downwardError,
-                        config_.standingHeightMaxDrop);
-                }
-
-                if (downwardError <= config_.standingHeightNormalizeDeadband) {
-                    state.standingHeightNormalizeApplied = true;
-                    state.solved.standingHeightSpineDelta = state.solved.spine;
-                    if (config_.debugLog) {
-                        const float actualDZ = liveHandMeanZ - rawHandMeanZ;
-                        const float targetDZ = -statureDelta;
-                        spdlog::debug(
-                            "StandingHeightVerify {:08X}: no-op targetDZ={:.3f} actualDZ={:.3f} residual={:.3f} finalSpine={:.3f} policy=tall-only-downward",
-                            state.formID,
-                            targetDZ,
-                            actualDZ,
-                            actualDZ - targetDZ,
-                            state.solved.spine);
-                    }
-                    state.contactProbeReason.clear();
-                    return;
-                }
-
-                const float maxHeightSpine = std::min(
-                    config_.standingHeightMaxSpineDeltaDeg,
-                    config_.standingLeanMaxSpineDeltaDeg);
-                const float previousSpine = std::max(0.0f, state.solved.spine);
-
-                constexpr float kMinAdaptiveCalibrationStepDeg = 1.5f;
-                constexpr float kCalibrationErrorFraction = 0.5f;
-                const float maxConfiguredProbe = std::max(0.0f, config_.standingHeightCalibrationStepDeg);
-                const float minAdaptiveProbe = std::min(kMinAdaptiveCalibrationStepDeg, maxConfiguredProbe);
-                const float adaptiveProbeMagnitude = maxConfiguredProbe > 0.0f ? std::clamp(
-                    downwardError * kCalibrationErrorFraction,
-                    minAdaptiveProbe,
-                    maxConfiguredProbe) : 0.0f;
-                const float availableMagnitude = std::max(0.0f, maxHeightSpine - previousSpine);
-                const float calibrationStep = std::clamp(
-                    adaptiveProbeMagnitude,
-                    0.0f,
-                    availableMagnitude);
-
-                if (std::abs(calibrationStep) <= 0.01f) {
-                    state.standingHeightNormalizeApplied = true;
-                    state.contactProbeReason.clear();
-                    return;
-                }
-
-                state.standingHeightCalibrationStartMeanZ = liveHandMeanZ;
-                state.standingHeightCalibrationStepDeg = calibrationStep;
-                state.standingHeightStage = 1;
-                state.standingHeightStageStartedAt = now;
-                state.standingHeightHasLastMeanHandZ = false;
-                state.standingHeightQuietCount = 0;
-                state.solved.spine = previousSpine + calibrationStep;
-
-                if (config_.debugLog) {
-                    spdlog::debug(
-                        "StandingHeightCalibrate {:08X}: begin downwardError={:.3f} adaptiveProbe={:.3f} probeStep={:.3f} spine={:.3f}->{:.3f} baselineHandZ={:.3f} policy=tall-only-downward",
-                        state.formID,
-                        downwardError,
-                        adaptiveProbeMagnitude,
-                        calibrationStep,
-                        previousSpine,
-                        state.solved.spine,
-                        liveHandMeanZ);
-                }
-
-                scheduleHeightProbe();
-                ApplySolvedCorrection(actor, state, "standing-height-calibration");
-                return;
-            }
-
-            if (state.standingHeightStage == 1) {
-                const float worldDrop = state.standingHeightCalibrationStartMeanZ - liveHandMeanZ;
-                const float responsePerDeg = std::abs(state.standingHeightCalibrationStepDeg) > kEpsilon ?
-                    worldDrop / state.standingHeightCalibrationStepDeg : 0.0f;
-                const bool responseObserved = responsePerDeg >= config_.standingHeightMinResponsePerDeg;
-                const bool quiet = state.standingHeightQuietCount >= config_.standingHeightQuietSamples;
-
-                if (config_.debugLog) {
-                    spdlog::debug(
-                        "StandingHeightSettle {:08X} [{}]: phase=calibration elapsed={}ms handMean={:.3f} worldDrop={:.3f} responsePerDeg={:.3f} minResponse={:.3f} quietDelta={:.3f} quiet={}/{} timeout={}",
-                        state.formID,
-                        state.contactProbeReason,
-                        elapsedMs,
-                        liveHandMeanZ,
-                        worldDrop,
-                        responsePerDeg,
-                        config_.standingHeightMinResponsePerDeg,
-                        state.standingHeightHasLastMeanHandZ ? quietDelta : 0.0f,
-                        state.standingHeightQuietCount,
-                        config_.standingHeightQuietSamples,
-                        timedOut);
-                }
-
-                if ((!responseObserved || !quiet) && !timedOut) {
-                    scheduleHeightProbe();
-                    return;
-                }
-
-                state.solved.standingHeightUnitsPerDegree = responsePerDeg;
-
-                if (!responseObserved) {
-
-                    const float restoreSpine =
-                        state.solved.spine - state.standingHeightCalibrationStepDeg;
-                    state.solved.spine = restoreSpine;
-                    state.solved.standingHeightSpineDelta = restoreSpine;
-                    state.standingHeightNormalizeApplied = true;
-                    if (config_.debugLog) {
-                        spdlog::debug(
-                            "StandingHeightSolve {:08X}: abort calibration response too small worldDrop={:.3f} probeStep={:.3f} responsePerDeg={:.3f}; restoringSpine={:.3f}",
-                            state.formID,
-                            worldDrop,
-                            state.standingHeightCalibrationStepDeg,
-                            responsePerDeg,
-                            restoreSpine);
-                    }
-                    state.contactProbeReason.clear();
-                    ApplySolvedCorrection(actor, state, "standing-height-calibration-restore");
-                    return;
-                }
-
-                const float currentObservedLift = liveHandMeanZ - state.standingHeightRawHandMeanZ;
-                const float currentDownwardError = std::max(
-                    0.0f,
-                    currentObservedLift + state.standingHeightStatureDelta);
-                const float extraDeg = currentDownwardError / responsePerDeg;
-                const float currentSpine = std::max(0.0f, state.solved.spine);
-                const float maxHeightSpine = std::min(
-                    config_.standingHeightMaxSpineDeltaDeg,
-                    config_.standingLeanMaxSpineDeltaDeg);
-                const float finalSpine = std::clamp(
-                    currentSpine + extraDeg,
-                    0.0f,
-                    maxHeightSpine);
-                state.solved.standingHeightSpineDelta = finalSpine;
-
-                if (config_.debugLog) {
-                    spdlog::debug(
-                        "StandingHeightSolve {:08X}: calibrated rawSpan={:.3f} canonicalSpan={:.3f} statureDelta={:.3f} initialObservedDZ={:.3f} initialDownwardError={:.3f} probeDrop={:.3f} unitsPerDeg={:.3f} currentObservedDZ={:.3f} currentDownwardError={:.3f} extraDeg={:.3f} spine={:.3f}->{:.3f} maxSpine={:.3f} actor={} policy=tall-only-downward",
-                        state.formID,
-                        state.standingHeightRawSpan,
-                        state.standingHeightCanonicalSpan,
-                        state.standingHeightStatureDelta,
-                        state.standingHeightObservedLift,
-                        state.standingHeightRequiredDrop,
-                        worldDrop,
-                        responsePerDeg,
-                        currentObservedLift,
-                        currentDownwardError,
-                        extraDeg,
-                        currentSpine,
-                        finalSpine,
-                        maxHeightSpine,
-                        actor->IsPlayerRef() ? "player" : "npc");
-                }
-
-                state.standingHeightStage = 2;
-                state.standingHeightStageStartedAt = now;
-                state.standingHeightHasLastMeanHandZ = false;
-                state.standingHeightQuietCount = 0;
-                state.solved.spine = finalSpine;
-                scheduleHeightProbe();
-                if (std::abs(finalSpine - currentSpine) > 0.01f) {
-                    ApplySolvedCorrection(actor, state, "standing-height-final");
-                }
-                return;
-            }
-
-            if (state.standingHeightStage == 2) {
-                const bool quiet = state.standingHeightQuietCount >= config_.standingHeightQuietSamples;
-                if (!quiet && !timedOut) {
-                    scheduleHeightProbe();
-                    return;
-                }
-
-                const float actualDZ = liveHandMeanZ - state.standingHeightRawHandMeanZ;
-                const float targetDZ = -state.standingHeightStatureDelta;
-                const float residual = actualDZ - targetDZ;
-                state.standingHeightNormalizeApplied = true;
-
-                if (config_.debugLog) {
-                    spdlog::debug(
-                        "StandingHeightVerify {:08X}: targetDZ={:.3f} actualDZ={:.3f} residual={:.3f} finalSpine={:.3f} unitsPerDeg={:.3f} quiet={} timeout={} actor={} policy=tall-only-downward",
-                        state.formID,
-                        targetDZ,
-                        actualDZ,
-                        residual,
-                        state.solved.spine,
-                        state.solved.standingHeightUnitsPerDegree,
-                        quiet,
-                        timedOut,
-                        actor->IsPlayerRef() ? "player" : "npc");
-                }
-
-                state.contactProbeReason.clear();
-                return;
-            }
-        }
-
-        if (state.contactAwaitingPropagation && liveCount > 0) {
-            const float observedMove = std::abs(meanLiveZ - state.contactPropagationReferenceMeanZ);
-            if (observedMove < config_.standingContactMinObservedMove) {
-                ++state.contactPropagationWaits;
-                if (state.contactPropagationWaits <= config_.standingContactMaxPropagationWaits) {
-                    if (shouldLog) {
-                        spdlog::debug(
-                            "StandingContactSolve {:08X}: WAIT propagation waits={} observedMove={:.3f} min={:.3f} spine={:.3f}",
-                            state.formID,
-                            state.contactPropagationWaits,
-                            observedMove,
-                            config_.standingContactMinObservedMove,
-                            state.solved.spine);
-                    }
-                    state.contactProbePending = true;
-                    state.contactProbeAt = Clock::now() +
-                        std::chrono::milliseconds(config_.standingContactPropagationRetryMs);
-                    state.keepAliveUntil = std::max(
-                        state.keepAliveUntil,
-                        state.contactProbeAt + std::chrono::milliseconds(350));
-                    Wake();
-                    return;
-                }
-
-                if (shouldLog) {
-                    spdlog::debug(
-                        "StandingContactSolve {:08X}: propagation-timeout waits={} observedMove={:.3f}; restoring best spine={:.3f}",
-                        state.formID,
-                        state.contactPropagationWaits,
-                        observedMove,
-                        state.contactBestValid ? state.contactBestSpine : 0.0f);
-                }
-                state.contactAwaitingPropagation = false;
-                state.contactSolveIteration = config_.standingContactMaxIterations;
-                if (state.contactBestValid && std::abs(state.solved.spine - state.contactBestSpine) > 0.01f) {
-                    state.solved.spine = state.contactBestSpine;
-                    ApplySolvedCorrection(actor, state, "contact-propagation-timeout-restore");
-                }
-                state.contactProbeReason.clear();
-                return;
-            }
-
-            if (shouldLog) {
-                spdlog::debug(
-                    "StandingContactSolve {:08X}: propagation-observed move={:.3f} after waits={} spine={:.3f}",
-                    state.formID,
-                    observedMove,
-                    state.contactPropagationWaits,
-                    state.solved.spine);
-            }
-            state.contactAwaitingPropagation = false;
-            state.contactPropagationWaits = 0;
-        }
-
-        if (count > 0) {
-            const float absError = std::abs(meanDZ);
-            if (!state.contactBestValid || absError < state.contactBestAbsError) {
-                state.contactBestValid = true;
-                state.contactBestAbsError = absError;
-                state.contactBestSpine = state.solved.spine;
-            }
-        }
-
-        if (config_.enableStandingContactSolver &&
-            state.stableMode == StablePoseMode::kStandingLean &&
-            count > 0 &&
-            state.contactSolveIteration < config_.standingContactMaxIterations &&
-            std::abs(meanDZ) > config_.standingContactDeadband) {
-
-            const float rawStep = meanDZ * config_.standingContactGainDegPerUnit;
-            const float step = std::clamp(
-                rawStep,
-                -config_.standingContactMaxStepDeg,
-                config_.standingContactMaxStepDeg);
-            const float previousSpine = state.solved.spine;
-            const float nextSpine = std::clamp(
-                previousSpine + step,
-                0.0f,
-                config_.standingLeanMaxSpineDeltaDeg);
-
-            if (std::abs(nextSpine - previousSpine) > 0.01f) {
-                ++state.contactSolveIteration;
-                state.solved.spine = nextSpine;
-                state.contactAwaitingPropagation = liveCount > 0;
-                state.contactPropagationReferenceMeanZ = meanLiveZ;
-                state.contactPropagationWaits = 0;
-
-                if (shouldLog) {
-                    spdlog::debug(
-                        "StandingContactSolve {:08X}: iter={} source={} meanDZ={:.3f} step={:.3f} spine {:.3f}->{:.3f} deadband={:.3f}",
-                        state.formID,
-                        state.contactSolveIteration,
-                        useSurface ? "surface" : "animation",
-                        meanDZ,
-                        step,
-                        previousSpine,
-                        nextSpine,
-                        config_.standingContactDeadband);
-                }
-
-                state.contactProbeReason.clear();
-                ApplySolvedCorrection(actor, state, "standing-contact-feedback");
-                return;
-            }
-        }
-
-        if (shouldLog && config_.enableStandingContactSolver &&
-            state.stableMode == StablePoseMode::kStandingLean) {
-            const char* status = std::abs(meanDZ) <= config_.standingContactDeadband ?
-                "converged" :
-                (state.contactSolveIteration >= config_.standingContactMaxIterations ? "max-iterations" : "clamped");
-            spdlog::debug(
-                "StandingContactSolve {:08X}: {} source={} iter={} meanDZ={:.3f} meanDist={:.3f} spine={:.3f} bestSpine={:.3f} bestAbs={:.3f}",
-                state.formID,
-                status,
-                useSurface ? "surface" : "animation",
-                state.contactSolveIteration,
-                meanDZ,
-                meanDistance,
-                state.solved.spine,
-                state.contactBestValid ? state.contactBestSpine : state.solved.spine,
-                state.contactBestValid ? state.contactBestAbsError : std::abs(meanDZ));
-        }
-
-        if (state.contactSolveIteration >= config_.standingContactMaxIterations &&
-            state.contactBestValid &&
-            std::abs(meanDZ) > state.contactBestAbsError + config_.standingContactDeadband &&
-            std::abs(state.solved.spine - state.contactBestSpine) > 0.01f) {
-            state.solved.spine = state.contactBestSpine;
-            ApplySolvedCorrection(actor, state, "standing-contact-best-restore");
-        }
-
-        state.contactProbeReason.clear();
     }
 
     std::optional<std::uint32_t> HeelFixManager::ReadRawActorState1Word(RE::Actor* actor) const
@@ -3214,7 +2655,7 @@ namespace TMS::RMHeelFix
             result.pelvis = 0.0f;
             result.spine = 0.0f;
 
-            if (config_.enableStandingLeanWaistCompensation &&
+            if (state.formID != 0x00000014 && config_.enableStandingLeanWaistCompensation &&
                 pose.torsoLength > kEpsilon) {
                 const float currentAngle = std::clamp(pose.torsoFromVerticalDeg, 0.0f, 89.5f);
                 const float currentVertical = pose.torsoLength * std::cos(currentAngle * kDegToRad);
@@ -3233,7 +2674,7 @@ namespace TMS::RMHeelFix
                     -config_.standingLeanMaxSpineDeltaDeg,
                     config_.standingLeanMaxSpineDeltaDeg);
 
-                if (config_.debugLog) {
+                if (config_.debugLog && config_.verboseDebugLog) {
                     spdlog::debug(
                         "StandingHeightPlan {:08X}: source=live-torso manualHeightScale={:.3f} referenceScale=1.000 "
                         "heelExcluded=true torsoLength={:.3f} torsoAngle={:.3f} currentVertical={:.3f} "
@@ -3269,11 +2710,10 @@ namespace TMS::RMHeelFix
         }
 
         if (mode == StablePoseMode::kSitting) {
-            result.sittingPelvisOffsetWorldZ = std::clamp(
-                state.raceSittingSeatOffset,
-                -15.0f, 15.0f);
+            result.sittingPelvisOffsetWorldZ = state.formID == 0x14 ? 0.0f : std::clamp(
+                state.raceSittingSeatOffset, -15.0f, 15.0f);
 
-            if (config_.debugLog) {
+            if (config_.debugLog && config_.verboseDebugLog) {
                 spdlog::debug(
                     "SittingSeatPlan {:08X}: pelvisOffsetWorldZ={:.3f} rawPelvisZ={:.3f} "
                     "rootHeelCancel={:.3f} manualAffectsLegIK=false policy=shared-actor-pelvis-z-only",
@@ -3282,6 +2722,14 @@ namespace TMS::RMHeelFix
                     pose.pelvis.valid ? pose.pelvis.z : 0.0f,
                     result.root);
             }
+        }
+
+        if (state.formID == 0x14 && mode == StablePoseMode::kSitting &&
+            config_.enableAdvancedSitting && config_.enableLegIK &&
+            SEPostAnimationProbe::GetSingleton().IsInstalled()) {
+
+            result.valid = true;
+            return result;
         }
 
         auto solveLeg = [&](const LegPose& leg) -> LegSolverResult {
@@ -3364,7 +2812,7 @@ namespace TMS::RMHeelFix
             };
             float poleLength = Length(pole);
             if (poleLength <= 0.01f) {
-                
+
                 const float lowerAlongEnd = Dot(lower, rawEndHat);
                 pole = {
                     lower.x - rawEndHat.x * lowerAlongEnd,
@@ -3374,7 +2822,7 @@ namespace TMS::RMHeelFix
                 poleLength = Length(pole);
             }
             if (poleLength <= 0.01f) {
-                
+
                 return out;
             }
             pole = { pole.x / poleLength, pole.y / poleLength, pole.z / poleLength };
@@ -3440,6 +2888,9 @@ namespace TMS::RMHeelFix
 
     void HeelFixManager::RebuildSolver(ActorState& state, StablePoseMode mode, std::string_view reason)
     {
+        if (mode != StablePoseMode::kStandingLean) {
+            state.standingSpineBlendActive = false;
+        }
         const PoseSnapshot& sourcePose = state.hasBasePose ? state.basePose : PoseSnapshot{};
         state.stableMode = mode;
 
@@ -3463,45 +2914,64 @@ namespace TMS::RMHeelFix
             }
         }
 
+        const bool restartPlayerLegs = state.formID == 0x14 && state.phase == FurniturePhase::kSeated &&
+            state.solved.valid && mode == StablePoseMode::kSitting;
         state.solved = SolvePose(state, sourcePose, mode);
+        if (state.formID == 0x00000014) {
+            state.sittingEquipPending = false;
+            state.sittingEquipReleasing = false;
+            state.sittingEquipDirty = false;
+            state.sittingSeatAfterEquipment = false;
+            state.sittingPelvisSubmitted.reset();
+            if (auto* actor = RE::TESForm::LookupByID<RE::Actor>(state.formID)) {
+                state.sittingFootwear = ReadSittingFootwear(actor);
+                state.sittingFootwear.heel = state.heelHeight;
+            }
+            state.sittingSeatSolve = {};
+            state.sittingPelvisBlend = {};
+            state.sittingSeatReleaseAfterSettle = false;
+            state.sittingSeatRef = 0;
+            state.sittingSeatZ = 0.0f;
+            state.sittingSeatPending = config_.enableAdvancedSitting &&
+                mode == StablePoseMode::kSitting && state.solved.valid &&
+                state.heelHeight > config_.minHeelHeight && !state.carriageProbeSession;
+            state.sittingSeatNext = Clock::now() + std::chrono::milliseconds(350);
+            if (state.sittingSeatPending) {
+                if (restartPlayerLegs) SEPostAnimationProbe::GetSingleton().RestartSittingLegSolve();
+                spdlog::debug("P4.2 SeatInit {:08X}: initial=0.000 policy=surface-only", state.formID);
+            }
+            state.contactSurfaceProbePending = false;
+            state.contactSurfaceProbeLogged = false;
+            state.contactSurfaceProbeStage = 0;
+            state.standingSurfaceSolve = {};
+            state.standingSurfaceReference = {};
+            if (config_.enableStandingLeanSolver &&
+                config_.enableAdvancedSitting && mode == StablePoseMode::kStandingLean &&
+                state.heelHeight > config_.minHeelHeight) {
+                if (config_.debugLog) {
+                    spdlog::debug("StandingSurfaceInit {:08X} [{}]: initial=0.000 policy=surface-only",
+                        state.formID, reason);
+                }
+            }
+        }
         state.solvedHeelHeight = state.heelHeight;
-        state.contactProbePending = false;
-        state.contactProbeReason.clear();
-        state.contactSolveIteration = 0;
-        state.contactLastMeanDZ = 0.0f;
-        state.contactLastMeanDistance = 0.0f;
-        state.contactAwaitingPropagation = false;
-        state.contactPropagationReferenceMeanZ = 0.0f;
-        state.contactPropagationWaits = 0;
-        state.contactBestAbsError = std::numeric_limits<float>::max();
-        state.contactBestSpine = state.solved.spine;
-        state.contactBestValid = false;
-        state.standingHeightNormalizeApplied = false;
-        state.standingHeightStage = 0;
-        state.standingHeightStageStartedAt = TimePoint{};
-        state.standingHeightHasLastMeanHandZ = false;
-        state.standingHeightLastMeanHandZ = 0.0f;
-        state.standingHeightQuietCount = 0;
-        state.standingHeightRawHandMeanZ = 0.0f;
-        state.standingHeightRawFootMeanZ = 0.0f;
-        state.standingHeightRawSpan = 0.0f;
-        state.standingHeightCanonicalSpan = 0.0f;
-        state.standingHeightStatureDelta = 0.0f;
-        state.standingHeightObservedLift = 0.0f;
-        state.standingHeightRequiredDrop = 0.0f;
-        state.standingHeightCalibrationStartMeanZ = 0.0f;
-        state.standingHeightCalibrationStepDeg = 0.0f;
-        state.solved.standingHeightMeasuredDZ = 0.0f;
-        state.solved.standingHeightStatureDelta = 0.0f;
-        state.solved.standingHeightRequiredDrop = 0.0f;
-        state.solved.standingHeightUnitsPerDegree = 0.0f;
-        state.solved.standingHeightSpineDelta = 0.0f;
+
         const bool hotSwap = reason.find("hot-swap") != std::string_view::npos;
         state.contactSettleUntil = hotSwap ?
             Clock::now() + std::chrono::milliseconds(config_.standingContactHotSwapSettleMs) :
             Clock::now();
 
-        if (config_.debugLog && state.formID == 0x00000014) {
+        const bool livePlayerLegs = state.formID == 0x14 && mode == StablePoseMode::kSitting &&
+            config_.enableAdvancedSitting && config_.enableLegIK &&
+            SEPostAnimationProbe::GetSingleton().IsInstalled();
+        if (livePlayerLegs && config_.debugLog &&
+            (config_.verboseDebugLog || !IsMenuLiveUpdateReason(reason))) {
+            spdlog::debug("DynamicSolve {:08X} [{}]: mode={} heel={:.3f} scale={:.4f} root={:.3f} seatPelvisZ={:.3f} basePoseValid={} legPolicy=POST_ANIMATION_REAL_CONTACT",
+                state.formID, reason, StableModeName(mode), state.heelHeight, state.heelParentWorldScale,
+                state.solved.root, state.solved.sittingPelvisOffsetWorldZ, state.hasBasePose);
+        }
+        if (!livePlayerLegs && config_.debugLog && state.formID == 0x00000014 &&
+            (config_.verboseDebugLog || !IsMenuLiveUpdateReason(reason))) {
             float avgThigh = 0.0f;
             float avgKnee = 0.0f;
             std::uint32_t legCount = 0;
@@ -3571,7 +3041,8 @@ namespace TMS::RMHeelFix
                 state.solved.right.clamped);
         }
 
-        if (config_.debugLog && mode == StablePoseMode::kSitting && state.formID == 0x00000014) {
+        if (!livePlayerLegs && config_.debugLog && mode == StablePoseMode::kSitting && state.formID == 0x00000014 &&
+            config_.verboseDebugLog) {
             spdlog::debug(
                 "SittingHeightDiag {:08X} [{}]: enabled={} scale={:.4f} reference={:.4f} "
                 "L(rawSpan={:.3f} canonical={:.3f} statureDelta={:.3f} totalLiftZ={:.3f}) "
@@ -3591,31 +3062,93 @@ namespace TMS::RMHeelFix
                 state.solved.right.totalTargetLiftZ);
         }
 
-        if (config_.debugLog && mode == StablePoseMode::kStandingLean) {
-            if (config_.enableStandingLeanWaistCompensation) {
-                spdlog::debug(
-                    "StandingHeightPolicy {:08X} [{}]: enabled=true manualHeightScale={:.3f} "
-                    "referenceScale=1.000 imperialHeightDeltaDeg=0 heelExcluded=true maxAbsSpine={:.3f} sign={:.3f} "
-                    "legacyHeightNormalize={} blockedWhileHeightActive=true scope={}",
-                    state.formID,
-                    reason,
-                    state.raceStandingHeightScale,
-                    config_.standingLeanMaxSpineDeltaDeg,
-                    config_.standingLeanSpineSign,
-                    config_.enableStandingHeightCompensation,
-                    VanillaRaceFamilyName(state.raceFamily));
-            } else if (config_.enableStandingHeightCompensation) {
-                spdlog::debug(
-                    "StandingHeightPlan {:08X} [{}]: source=legacy-canonical-scale+self-calibration interval={}ms timeout={}ms quietSamples={} referenceScale={:.3f} maxAbsSpine={:.3f} scaleDiag={:.4f}",
-                    state.formID,
-                    reason,
-                    config_.standingHeightNormalizeDelayMs,
-                    config_.standingHeightSettleTimeoutMs,
-                    config_.standingHeightQuietSamples,
-                    config_.standingHeightReferenceScale,
-                    config_.standingHeightMaxSpineDeltaDeg,
-                    state.heelParentWorldScale);
+        if (config_.debugLog && state.formID != 0x00000014 && mode == StablePoseMode::kStandingLean &&
+            (config_.verboseDebugLog || !IsMenuLiveUpdateReason(reason)) && config_.enableStandingLeanWaistCompensation) {
+            spdlog::debug("NPCStandingHeightPolicy {:08X} [{}]: manualHeightScale={:.3f} maxAbsSpine={:.3f} sign={:.3f} scope={}",
+                state.formID, reason, state.raceStandingHeightScale, config_.standingLeanMaxSpineDeltaDeg,
+                config_.standingLeanSpineSign, RacePresetKeyLabel(state.raceKey));
+        }
+    }
+
+    void HeelFixManager::LogStandingSpineBlendAnchors(
+        RE::Actor* actor, const ActorState& state, std::string_view stage) const
+    {
+        if (!config_.debugLog || !actor || !actor->Get3D()) {
+            return;
+        }
+        auto nodeHeight = [&](const char* name) -> std::optional<float> {
+            auto* node = actor->Get3D()->GetObjectByName(RE::BSFixedString(name));
+            return node ? std::optional<float>{ node->world.translate.z } : std::nullopt;
+        };
+        const auto head = nodeHeight(kNpcHeadNode);
+        const auto left = nodeHeight(kLeftHandNode);
+        const auto right = nodeHeight(kRightHandNode);
+        spdlog::debug(
+            "StandingPoseBlend ANCHOR {:08X} [{}]: headZ={:.3f} headValid={} "
+            "leftHandZ={:.3f} leftValid={} rightHandZ={:.3f} rightValid={}",
+            state.formID, stage, head.value_or(0.0f), head.has_value(),
+            left.value_or(0.0f), left.has_value(), right.value_or(0.0f), right.has_value());
+    }
+
+    void HeelFixManager::AdvanceStandingSpineBlend(RE::Actor* actor, ActorState& state, TimePoint now)
+    {
+        if (!state.standingSpineBlendActive) {
+            return;
+        }
+
+        if (!actor || !actor->IsPlayerRef() || !niTransform_ || !actor->Get3D() ||
+            state.phase != FurniturePhase::kSeated || state.stableMode != StablePoseMode::kStandingLean ||
+            !state.solved.valid || state.heelHeight <= config_.minHeelHeight) {
+            state.standingSpineBlendActive = false;
+            return;
+        }
+
+        const float target = state.solved.spine * config_.standingLeanSpineSign;
+        if (std::abs(target - state.standingSpineBlendTarget) > kStandingSpineBlendTargetTolerance) {
+
+            state.standingSpineBlendFrom = state.standingSpineBlendCurrent;
+            state.standingSpineBlendTarget = target;
+            state.standingSpineBlendStartedAt = now;
+            if (config_.debugLog) {
+                spdlog::debug("StandingPoseBlend RETARGET {:08X}: from={:.3f} target={:.3f} duration={}ms",
+                    state.formID, state.standingSpineBlendFrom, target, kStandingSpineBlendDuration.count());
             }
+        }
+
+        const float durationMs = static_cast<float>(kStandingSpineBlendDuration.count());
+        const float elapsedMs = static_cast<float>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            now - state.standingSpineBlendStartedAt).count());
+        const float t = std::clamp(elapsedMs / durationMs, 0.0f, 1.0f);
+        const float eased = t * t * (3.0f - 2.0f * t);
+        const float next = state.standingSpineBlendFrom +
+            (state.standingSpineBlendTarget - state.standingSpineBlendFrom) * eased;
+        const bool finished = t >= 1.0f;
+
+        if (finished || std::abs(next - state.standingSpineBlendCurrent) >= kStandingSpineBlendWriteTolerance) {
+            const bool female = IsFemale(actor);
+            if (std::abs(next) > kEpsilon) {
+                SKEE::INiTransformInterface::Rotation rotation{ 0.0f, 0.0f, next };
+                niTransform_->AddNodeTransformRotation(actor, false, female, kSpineNode, kOurKey, rotation);
+            } else if (niTransform_->HasNodeTransformRotation(actor, false, female, kSpineNode, kOurKey)) {
+                niTransform_->RemoveNodeTransformRotation(actor, false, female, kSpineNode, kOurKey);
+            }
+            niTransform_->UpdateNodeTransforms(actor, false, female, kSpineNode);
+            state.standingSpineBlendCurrent = next;
+            state.transformPresent = HasOurCorrectionTransforms(actor);
+            state.correctionApplied = true;
+        }
+
+        if (finished) {
+            state.standingSpineBlendActive = false;
+            if (config_.debugLog) {
+                spdlog::debug(
+                    "StandingPoseBlend COMPLETE {:08X}: angle={:.3f} target={:.3f} elapsed={}ms",
+                    state.formID, state.standingSpineBlendCurrent,
+                    state.standingSpineBlendTarget, static_cast<int>(elapsedMs));
+            }
+            LogStandingSpineBlendAnchors(actor, state, "complete");
+
+            ScheduleContactSurfaceProbe(state);
         }
     }
 
@@ -3631,15 +3164,16 @@ namespace TMS::RMHeelFix
 
         if (!state.solved.valid || staleHeelSolution) {
             const auto rawSit = ReadRawSitSleepState(actor).value_or(0);
-            if (!state.hasBasePose && (rawSit == 3 || rawSit == 7)) {
+            const bool stableFurnitureState = IsStableFurnitureState(actor, rawSit);
+            if (!state.hasBasePose && stableFurnitureState) {
                 state.basePose = CapturePose(actor);
                 state.hasBasePose = state.basePose.valid;
             }
 
             StablePoseMode mode = StablePoseMode::kNone;
-            if (rawSit == 3) {
+            if (stableFurnitureState && rawSit == 3) {
                 mode = ClassifySittingPose(state.basePose);
-            } else if (rawSit == 7) {
+            } else if (stableFurnitureState && rawSit == 7) {
                 mode = StablePoseMode::kSleeping;
             } else if (state.stableMode != StablePoseMode::kNone) {
                 mode = state.stableMode;
@@ -3699,10 +3233,107 @@ namespace TMS::RMHeelFix
         }
     }
 
+    void HeelFixManager::LogCarriageProbe(
+        RE::Actor* actor, const ActorState& state, std::string_view stage) const
+    {
+        if (!config_.debugLog || !state.carriageProbeSession || !actor || !actor->IsPlayerRef()) {
+            return;
+        }
+
+        auto* skeleton = actor->Get3D();
+        auto height = [&](const char* name) -> std::optional<float> {
+            auto* node = skeleton ? skeleton->GetObjectByName(RE::BSFixedString(name)) : nullptr;
+            return node ? std::optional<float>(node->world.translate.z) : std::nullopt;
+        };
+        const auto rootWorld = height(kRootNode);
+        const auto pelvisWorld = height(kNpcPelvisNode);
+        const auto headWorld = height(kNpcHeadNode);
+        const auto leftFootWorld = height(kLeftFootNode);
+        const auto rightFootWorld = height(kRightFootNode);
+        auto* root = skeleton ? skeleton->GetObjectByName(RE::BSFixedString(kRootNode)) : nullptr;
+        const auto female = IsFemale(actor);
+        const bool hasInternal = niTransform_ && niTransform_->HasNodeTransformPosition(
+            actor, false, female, kRootNode, kRaceMenuInternalKey);
+        const bool hasOurs = niTransform_ && niTransform_->HasNodeTransformPosition(
+            actor, false, female, kRootNode, kOurKey);
+        const auto internalZ = hasInternal ? niTransform_->GetNodeTransformPosition(
+            actor, false, female, kRootNode, kRaceMenuInternalKey).z : 0.0f;
+        const auto oursZ = hasOurs ? niTransform_->GetNodeTransformPosition(
+            actor, false, female, kRootNode, kOurKey).z : 0.0f;
+        const auto rawSit = ReadRawSitSleepState(actor);
+
+        auto* furniture = state.furnitureRefID ?
+            RE::TESForm::LookupByID<RE::TESObjectREFR>(state.furnitureRefID) : nullptr;
+        const auto furnitureZ = furniture ?
+            std::optional<float>(furniture->GetPosition().z) : std::nullopt;
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            Clock::now() - state.carriageEnteredAt).count();
+        const auto exitMs = state.carriageExitStateAt == TimePoint{} ? -1LL :
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                Clock::now() - state.carriageExitStateAt).count();
+
+        spdlog::debug(
+            "CarriageProbe SAMPLE {:08X} [{}]: seq={} elapsed={}ms exitStateAge={}ms "
+            "phase={} rawSit={} occupied={} mounted={} isolation={} "
+            "root(local={:.3f} world={:.3f} valid={}) SKEE(internal={}({:.3f}) ours={}({:.3f}) sum={:.3f}) "
+            "pelvisWorld={:.3f} valid={} pelvisToRef={:.3f} headWorld={:.3f} "
+            "feetWorld=({:.3f},{:.3f}) refZ={:.3f} refValid={} solved(root={:.3f} pelvisZ={:.3f})",
+            state.formID, stage, state.carriageSampleCount, elapsed, exitMs,
+            PhaseName(state.phase), rawSit.value_or(0xFFFFFFFFu),
+            static_cast<bool>(actor->GetOccupiedFurniture()), actor->IsOnMount(),
+            state.carriageRootIsolationSession,
+            root ? root->local.translate.z : 0.0f, rootWorld.value_or(0.0f), rootWorld.has_value(),
+            hasInternal, internalZ, hasOurs, oursZ, internalZ + oursZ,
+            pelvisWorld.value_or(0.0f), pelvisWorld.has_value(),
+            (pelvisWorld && furnitureZ) ? (*pelvisWorld - *furnitureZ) : 0.0f,
+            headWorld.value_or(0.0f), leftFootWorld.value_or(0.0f), rightFootWorld.value_or(0.0f),
+            furnitureZ.value_or(0.0f), furnitureZ.has_value(),
+            state.solved.root, state.solved.sittingPelvisOffsetWorldZ);
+    }
+
+    void HeelFixManager::AdvanceCarriageProbe(RE::Actor* actor, ActorState& state, TimePoint now)
+    {
+        if (!state.carriageProbeSession || !actor || !actor->IsPlayerRef()) {
+            return;
+        }
+        if (!config_.debugLog) {
+
+            if (state.carriageAfterExit) state.carriageProbeSession = false;
+            return;
+        }
+        if (state.carriageAfterExit) {
+            if (now < state.carriageNextSample) return;
+            ++state.carriageSampleCount;
+            LogCarriageProbe(actor, state, "post-exit");
+            constexpr std::array delays{ 50, 150, 400 };
+            if (state.carriageAfterExitCount >= delays.size()) {
+                state.carriageAfterExit = false;
+                state.carriageProbeSession = false;
+                state.carriageRootIsolationSession = false;
+            } else {
+                const auto nextDelay = delays[state.carriageAfterExitCount++];
+                state.carriageNextSample = state.phaseStarted + std::chrono::milliseconds(nextDelay);
+            }
+            return;
+        }
+        const auto rawSit = ReadRawSitSleepState(actor).value_or(0xFFFFFFFFu);
+        if (state.carriagePreviousPhase != state.phase || state.carriagePreviousSit != rawSit) {
+            state.carriagePreviousPhase = state.phase;
+            state.carriagePreviousSit = rawSit;
+            ++state.carriageSampleCount;
+            LogCarriageProbe(actor, state, "phase-or-sit-change");
+        }
+        if (now < state.carriageNextSample) return;
+        ++state.carriageSampleCount;
+        LogCarriageProbe(actor, state, "periodic");
+        const auto entryAge = now - state.carriageEnteredAt;
+        state.carriageNextSample = now + (entryAge < std::chrono::seconds(1) ?
+            kCarriageProbeEnterInterval : kCarriageProbeInterval);
+    }
+
     void HeelFixManager::CleanupOurTransforms(RE::Actor* actor, bool updateVisuals)
     {
-         
-         
+
         if (!niTransform_ || !actor) {
             return;
         }
@@ -3730,21 +3361,21 @@ namespace TMS::RMHeelFix
         if (niTransform_->HasNodeTransformPosition(actor, false, female, kRightFootEndpointNode, kOurKey)) {
             removed |= niTransform_->RemoveNodeTransformPosition(actor, false, female, kRightFootEndpointNode, kOurKey);
         }
-        
+
         if (niTransform_->HasNodeTransformPosition(actor, false, female, kLegacyLeftFootControlNode, kOurKey)) {
             removed |= niTransform_->RemoveNodeTransformPosition(actor, false, female, kLegacyLeftFootControlNode, kOurKey);
         }
         if (niTransform_->HasNodeTransformPosition(actor, false, female, kLegacyRightFootControlNode, kOurKey)) {
             removed |= niTransform_->RemoveNodeTransformPosition(actor, false, female, kLegacyRightFootControlNode, kOurKey);
         }
-        
+
         if (niTransform_->HasNodeTransformPosition(actor, false, female, kLeftFootNode, kOurKey)) {
             removed |= niTransform_->RemoveNodeTransformPosition(actor, false, female, kLeftFootNode, kOurKey);
         }
         if (niTransform_->HasNodeTransformPosition(actor, false, female, kRightFootNode, kOurKey)) {
             removed |= niTransform_->RemoveNodeTransformPosition(actor, false, female, kRightFootNode, kOurKey);
         }
-        
+
         removeRotation(kPelvisNode);
         removeRotation(kSpineNode);
         removeRotation(kLeftHipCmeNode);
@@ -3771,7 +3402,7 @@ namespace TMS::RMHeelFix
             niTransform_->UpdateNodeTransforms(actor, false, female, kRightFootEndpointNode);
             niTransform_->UpdateNodeTransforms(actor, false, female, kLegacyLeftFootControlNode);
             niTransform_->UpdateNodeTransforms(actor, false, female, kLegacyRightFootControlNode);
-            
+
             niTransform_->UpdateNodeTransforms(actor, false, female, kLeftFootNode);
             niTransform_->UpdateNodeTransforms(actor, false, female, kRightFootNode);
         }
@@ -3795,16 +3426,67 @@ namespace TMS::RMHeelFix
         const bool standingLean = standingPose && state.stableMode == StablePoseMode::kStandingLean;
 
         const float pelvisAngle = 0.0f;
-        const float spineAngle = standingLean ?
+        const float fullSpineAngle = standingLean ?
             state.solved.spine * config_.standingLeanSpineSign : 0.0f;
-        const float leftHipAngle = sittingIK && state.solved.left.valid ?
+        float spineAngle = fullSpineAngle;
+
+        if (actor->IsPlayerRef()) {
+            const bool eligible = state.phase == FurniturePhase::kSeated && standingLean;
+            if (state.standingSpineBlendActive) {
+                if (eligible) {
+
+                    spineAngle = state.standingSpineBlendCurrent;
+                } else {
+                    state.standingSpineBlendActive = false;
+                }
+            } else if (eligible && !state.standingSpineBlendStarted &&
+                reason == "sitstate-3" && std::abs(fullSpineAngle) > kStandingSpineBlendTargetTolerance) {
+                state.standingSpineBlendStarted = true;
+                state.standingSpineBlendActive = true;
+                const bool hasSpine = niTransform_->HasNodeTransformRotation(
+                    actor, false, female, kSpineNode, kOurKey);
+                state.standingSpineBlendFrom = hasSpine ? niTransform_->GetNodeTransformRotation(
+                    actor, false, female, kSpineNode, kOurKey).bank : 0.0f;
+                state.standingSpineBlendCurrent = state.standingSpineBlendFrom;
+                state.standingSpineBlendTarget = fullSpineAngle;
+                state.standingSpineBlendStartedAt = Clock::now();
+                spineAngle = state.standingSpineBlendFrom;
+                if (config_.debugLog) {
+                    spdlog::debug(
+                        "StandingPoseBlend START {:08X} [{}]: from={:.3f} target={:.3f} duration={}ms "
+                        "mode=standing-lean scope=player-spine-only",
+                        state.formID, reason, state.standingSpineBlendFrom,
+                        state.standingSpineBlendTarget, kStandingSpineBlendDuration.count());
+                }
+                LogStandingSpineBlendAnchors(actor, state, "start");
+                state.keepAliveUntil = std::max(
+                    state.keepAliveUntil, state.standingSpineBlendStartedAt +
+                    kStandingSpineBlendDuration + std::chrono::milliseconds(100));
+                Wake();
+            }
+        }
+
+        const auto postAnimMode = SEPostAnimationProbe::GetSingleton().GetMode();
+        const bool postAnimOwnsPlayerLegs =
+            SEPostAnimationProbe::GetSingleton().ShouldSuppressProductionLegs(actor) ||
+            ReservePlayerSeatedLegsForPostAnimation(actor, sittingIK);
+
+        const float leftHipAngle = !postAnimOwnsPlayerLegs && sittingIK && state.solved.left.valid ?
             state.solved.left.hipDelta * config_.leftHipSign : 0.0f;
-        const float rightHipAngle = sittingIK && state.solved.right.valid ?
+        const float rightHipAngle = !postAnimOwnsPlayerLegs && sittingIK && state.solved.right.valid ?
             state.solved.right.hipDelta * config_.rightHipSign : 0.0f;
-        const float leftKneeAngle = sittingIK && state.solved.left.valid ?
+        const float leftKneeAngle = !postAnimOwnsPlayerLegs && sittingIK && state.solved.left.valid ?
             state.solved.left.kneeDelta * config_.leftKneeSign : 0.0f;
-        const float rightKneeAngle = sittingIK && state.solved.right.valid ?
+        const float rightKneeAngle = !postAnimOwnsPlayerLegs && sittingIK && state.solved.right.valid ?
             state.solved.right.kneeDelta * config_.rightKneeSign : 0.0f;
+
+        if (config_.debugLog && postAnimOwnsPlayerLegs && sittingIK &&
+            (config_.verboseDebugLog ||
+             (!IsMenuLiveUpdateReason(reason) && !IsHighFrequencyPlayerCorrectionReason(reason)))) {
+            spdlog::debug(
+                "PostAnimLegOwnership {:08X} [{}]: mode={} productionRaceMenuHipCalf=RESERVED_FOR_POSTANIM rootPelvis=KEPT",
+                state.formID, reason, static_cast<unsigned>(postAnimMode));
+        }
 
         auto worldZLiftToParentLocal = [&](const char* nodeName, float worldZ) -> std::optional<SKEE::INiTransformInterface::Position> {
             if (std::abs(worldZ) <= kEpsilon) {
@@ -3853,6 +3535,12 @@ namespace TMS::RMHeelFix
             std::abs(leftKneeAngle) > kEpsilon ||
             std::abs(rightKneeAngle) > kEpsilon;
         if (!wantsRoot && !wantsAnyPosition && !wantsAnyRotation) {
+            if (state.standingSpineBlendActive && actor->IsPlayerRef()) {
+
+                state.transformPresent = HasOurCorrectionTransforms(actor);
+                state.correctionApplied = true;
+                return;
+            }
 
             RemoveCorrection(actor, state, reason);
             if (state.solved.valid &&
@@ -3861,19 +3549,18 @@ namespace TMS::RMHeelFix
                  state.stableMode == StablePoseMode::kStandingLean)) {
                 state.transformPresent = false;
                 state.correctionApplied = true;
-                if (actor->IsPlayerRef() && state.stableMode == StablePoseMode::kStandingLean) {
-                    ScheduleStandingContactProbe(state, reason);
-                }
                 if (actor->IsPlayerRef()) {
                     ScheduleContactSurfaceProbe(state);
                 }
                 if (config_.debugLog) {
                     if (actor->IsPlayerRef()) {
-                        spdlog::debug(
-                            "StandingNoRootApply {:08X} [{}]: mode={} rootRequest=0.000 spine=0.000 "
-                            "correctionApplied=true policy=racemenu-root+manual-height-zero",
-                            state.formID, reason, StableModeName(state.stableMode));
-                    } else {
+                        if (config_.verboseDebugLog || !IsMenuLiveUpdateReason(reason)) {
+                            spdlog::debug(
+                                "StandingNoRootApply {:08X} [{}]: mode={} rootRequest=0.000 spine=0.000 "
+                                "correctionApplied=true policy=racemenu-root+neutral-spine",
+                                state.formID, reason, StableModeName(state.stableMode));
+                        }
+                    } else if (config_.verboseDebugLog) {
                         spdlog::debug(
                             "NPCFixProbe {:08X} [{}]: mode={} rootRequest=0.000 transformPresent=false "
                             "correctionApplied=true policy=shared-no-transform",
@@ -3902,6 +3589,8 @@ namespace TMS::RMHeelFix
         };
 
         setPosition(kPelvisNode, sittingPelvisLocal);
+        if (actor->IsPlayerRef() && state.stableMode == StablePoseMode::kSitting)
+            state.sittingPelvisSubmitted = sittingPelvisLocal;
         setPosition(kLeftFootEndpointNode, leftFootLocal);
         setPosition(kRightFootEndpointNode, rightFootLocal);
 
@@ -3979,7 +3668,7 @@ namespace TMS::RMHeelFix
             ScheduleNPCVisualVerify(state, reason, true);
         }
 
-        if (config_.debugLog && !actor->IsPlayerRef()) {
+        if (config_.debugLog && config_.verboseDebugLog && !actor->IsPlayerRef()) {
             const bool hasRoot = niTransform_->HasNodeTransformPosition(actor, false, female, kRootNode, kOurKey);
             const float storedRoot = hasRoot ?
                 niTransform_->GetNodeTransformPosition(actor, false, female, kRootNode, kOurKey).z : 0.0f;
@@ -4016,7 +3705,9 @@ namespace TMS::RMHeelFix
             LogNPCChainProbe(actor, state, std::string("apply-") + std::string(reason));
         }
 
-        if (config_.debugLog && actor->IsPlayerRef()) {
+        if (config_.debugLog && actor->IsPlayerRef() &&
+            (config_.verboseDebugLog ||
+             (!IsMenuLiveUpdateReason(reason) && !IsHighFrequencyPlayerCorrectionReason(reason)))) {
             const bool hasRoot = niTransform_->HasNodeTransformPosition(actor, false, female, kRootNode, kOurKey);
             const float stored = hasRoot ?
                 niTransform_->GetNodeTransformPosition(actor, false, female, kRootNode, kOurKey).z : 0.0f;
@@ -4051,7 +3742,7 @@ namespace TMS::RMHeelFix
                 rightFootLocal ? rightFootLocal->y : 0.0f,
                 rightFootLocal ? rightFootLocal->z : 0.0f,
                 actor->Get3D()->GetObjectByName(RE::BSFixedString(kRightFootEndpointNode)) != nullptr);
-            if (state.stableMode == StablePoseMode::kSitting) {
+            if (config_.verboseDebugLog && state.stableMode == StablePoseMode::kSitting) {
                 const float pelvisBefore = pelvisWorldBefore.value_or(0.0f);
                 const float pelvisAfter = pelvisWorldAfter.value_or(0.0f);
                 const float headBefore = headWorldBefore.value_or(0.0f);
@@ -4064,7 +3755,7 @@ namespace TMS::RMHeelFix
                     pelvisBefore, pelvisAfter, pelvisAfter - pelvisBefore,
                     headBefore, headAfter, headAfter - headBefore);
             }
-            if (standingPose) {
+            if (config_.verboseDebugLog && standingPose) {
                 const float pelvisBefore = pelvisWorldBefore.value_or(0.0f);
                 const float pelvisAfter = pelvisWorldAfter.value_or(0.0f);
                 const float headBefore = headWorldBefore.value_or(0.0f);
@@ -4092,13 +3783,25 @@ namespace TMS::RMHeelFix
             LogCameraProbe(actor, state, std::string("apply-") + std::string(reason));
         }
 
-        if (standingPose) {
-            ScheduleStandingContactProbe(state, reason);
-        }
     }
 
     void HeelFixManager::RemoveCorrection(RE::Actor* actor, ActorState& state, std::string_view reason)
     {
+        if (state.standingSpineBlendActive && config_.debugLog && actor && actor->IsPlayerRef()) {
+            spdlog::debug("StandingPoseBlend CANCEL {:08X} [{}]: current={:.3f} target={:.3f}",
+                state.formID, reason, state.standingSpineBlendCurrent, state.standingSpineBlendTarget);
+        }
+        state.standingSpineBlendActive = false;
+        if (state.sittingPelvisBlend.active) {
+            if (config_.debugLog) {
+                spdlog::debug("P4.3 PelvisBlend CANCEL {:08X} [{}]: current={:.3f} target={:.3f}",
+                    state.formID, reason, state.solved.sittingPelvisOffsetWorldZ, state.sittingPelvisBlend.target);
+            }
+            state.sittingPelvisBlend = {};
+            state.sittingSeatPending = false;
+            state.sittingSeatReleaseAfterSettle = false;
+            state.solved.sittingPelvisOffsetWorldZ = 0.0f;
+        }
         if (!niTransform_ || !actor) {
             return;
         }
@@ -4139,7 +3842,7 @@ namespace TMS::RMHeelFix
         if (niTransform_->HasNodeTransformPosition(actor, false, female, kLegacyRightFootControlNode, kOurKey)) {
             legacyRightCmeFootRemoved |= niTransform_->RemoveNodeTransformPosition(actor, false, female, kLegacyRightFootControlNode, kOurKey);
         }
-        
+
         if (niTransform_->HasNodeTransformPosition(actor, false, female, kLeftFootNode, kOurKey)) {
             legacyLeftFootRemoved |= niTransform_->RemoveNodeTransformPosition(actor, false, female, kLeftFootNode, kOurKey);
         }
@@ -4230,7 +3933,11 @@ namespace TMS::RMHeelFix
 
     void HeelFixManager::SetCorrectionDirect(RE::Actor* actor, ActorState& state, bool shouldApply, std::string_view reason)
     {
+        if (actor && actor->IsPlayerRef() && state.sittingEquipPending) return;
         if (shouldApply && state.heelHeight > config_.minHeelHeight) {
+            if (actor && actor->IsPlayerRef() && state.standingSpineBlendActive) {
+                return;
+            }
             const bool intentionalZeroTransform = state.correctionApplied && !state.transformPresent &&
                 state.solved.valid &&
                 std::abs(state.solved.root) <= kEpsilon &&
@@ -4246,6 +3953,102 @@ namespace TMS::RMHeelFix
         }
     }
 
+    void HeelFixManager::FinalizeFurnitureExit(RE::Actor* actor, ActorState& state, std::string_view reason)
+    {
+        if (!actor) {
+            return;
+        }
+
+        const auto previousPhase = state.phase;
+        const bool equipmentInterrupted = actor->IsPlayerRef() && state.sittingEquipPending;
+        if (state.carriageProbeSession) {
+            LogCarriageProbe(actor, state, "before-atomic-exit-restore");
+        }
+        const bool hadCorrection = state.correctionApplied || state.transformPresent || HasOurCorrectionTransforms(actor);
+
+        state.phase = FurniturePhase::kNone;
+        state.standingSpineBlendStarted = false;
+        state.standingSpineBlendActive = false;
+        state.standingSpineBlendStartedAt = {};
+        state.standingSpineBlendFrom = 0.0f;
+        state.standingSpineBlendTarget = 0.0f;
+        state.standingSpineBlendCurrent = 0.0f;
+        state.stableMode = StablePoseMode::kNone;
+        state.solved = {};
+        state.sittingEquipPending = false;
+        state.sittingEquipReleasing = false;
+        state.sittingEquipDirty = false;
+        state.sittingSeatAfterEquipment = false;
+        state.sittingPelvisSubmitted.reset();
+        state.sittingSeatPending = false;
+        state.sittingSeatReleaseAfterSettle = false;
+        state.sittingPelvisBlend = {};
+        state.solvedHeelHeight = 0.0f;
+        state.hasBasePose = false;
+
+        state.contactSettleUntil = {};
+
+        state.contactSurfaceProbePending = false;
+        state.contactSurfaceProbeAt = {};
+        state.contactSurfaceProbeStage = 0;
+        state.contactSurfaceProbeLogged = false;
+        state.standingSurfaceSolve = {};
+        state.standingSurfaceReference = {};
+        state.stablePoseVerifyPending = false;
+        state.npcPoseSettleStartedAt = {};
+        state.npcPoseSettleLastPose = {};
+        state.npcPoseSettleHasLastPose = false;
+        state.npcPoseSettleQuietSamples = 0;
+        state.npcPoseSettleSamples = 0;
+        state.npcChainHoldProbePending = false;
+        state.npcChainHoldProbeStage = 0;
+        state.npcVisualVerifyPending = false;
+        state.npcVisualVerifyAttempts = 0;
+        state.npcVisualVerifyReason.clear();
+        state.phaseStarted = Clock::now();
+        state.nextStateProbe = state.phaseStarted + std::chrono::milliseconds(config_.stateProbeIntervalMs);
+        state.mtStateCount = 0;
+
+        SEPostAnimationProbe::GetSingleton().OnFurnitureExit(actor, reason);
+
+        RemoveCorrection(actor, state, reason);
+        ReapplyRootTransforms(actor, state, reason);
+        if (equipmentInterrupted) {
+            if (!actor->GetWornArmor(RE::BGSBipedObjectForm::BipedObjectSlot::kFeet, false)) state.heelHeight = 0.0f;
+            state.pendingEquipmentVisualCheck = false;
+            state.rootRecoveryPending = false;
+            ScheduleReconcile(actor, true);
+            spdlog::debug("SittingEquip CANCEL: reason=furniture-exit policy=standing-reconcile");
+        }
+
+        if (state.carriageProbeSession) {
+            LogCarriageProbe(actor, state, "after-atomic-exit-restore");
+            state.carriageAfterExit = true;
+            state.carriageAfterExitCount = 0;
+            state.carriageNextSample = Clock::now() + std::chrono::milliseconds(16);
+            state.keepAliveUntil = std::max(state.keepAliveUntil,
+                Clock::now() + std::chrono::milliseconds(600));
+        }
+
+        if (!actor->IsPlayerRef()) {
+            RequestNPCTransformRefresh(actor, state, reason);
+            ScheduleNPCVisualVerify(state, reason, true);
+        }
+
+        state.keepAliveUntil = std::max(
+            state.keepAliveUntil,
+            Clock::now() + std::chrono::milliseconds(config_.stateKeepAliveMs));
+
+        if (config_.debugLog) {
+            spdlog::debug(
+                "UnifiedFurnitureExitRestore {:08X}: reason={} previousPhase={} hadCorrection={} policy=EVENT_ATOMIC_RESTORE",
+                state.formID,
+                reason,
+                PhaseName(previousPhase),
+                hadCorrection);
+        }
+    }
+
     void HeelFixManager::EvaluateFurnitureParity(RE::Actor* actor, ActorState& state, std::string_view reason, bool forceLog)
     {
         if (!actor) {
@@ -4253,7 +4056,6 @@ namespace TMS::RMHeelFix
         }
 
         const auto now = Clock::now();
-        const bool occupied = static_cast<bool>(actor->GetOccupiedFurniture());
         const auto rawSit = ReadRawSitSleepState(actor);
 
         const bool logParity =
@@ -4272,7 +4074,7 @@ namespace TMS::RMHeelFix
         const auto sit = *rawSit;
         switch (state.phase) {
         case FurniturePhase::kEntering:
-            if ((sit == 3 || sit == 7) && occupied) {
+            if (IsStableFurnitureState(actor, sit)) {
 
                 if (!actor->IsPlayerRef() && sit == 3 && state.heelHeight > config_.minHeelHeight) {
                     if (!state.stablePoseVerifyPending) {
@@ -4312,6 +4114,7 @@ namespace TMS::RMHeelFix
                         sit,
                         StableModeName(state.stableMode));
                     SetCorrectionDirect(actor, state, true, sit == 7 ? "sleepstate-7" : "sitstate-3");
+                    LogCarriageProbe(actor, state, "sitstate-3-applied");
                 }
             } else {
                 SetCorrectionDirect(actor, state, false, "furniture-entering");
@@ -4337,45 +4140,31 @@ namespace TMS::RMHeelFix
                     RebuildSolver(state, StablePoseMode::kSleeping, "sleeping-resolve");
                 }
                 SetCorrectionDirect(actor, state, true, "sleepstate-sleeping");
+            } else if (sit == 4u) {
+
+                state.phase = FurniturePhase::kExiting;
+                if (state.carriageProbeSession) {
+                    state.carriageExitStateAt = now;
+                    LogCarriageProbe(actor, state, "sitstate-4-exit-start");
+                }
+                state.phaseStarted = now;
+                state.nextStateProbe = now + std::chrono::milliseconds(config_.stateProbeIntervalMs);
+                state.keepAliveUntil = now + std::chrono::milliseconds(config_.stateKeepAliveMs);
+                if (config_.debugLog) {
+                    spdlog::debug(
+                        "FurnitureExitHold {:08X}: reason=exit-state-4 previousPhase=seated policy=HOLD_UNTIL_FURNITURE_EVENT",
+                        state.formID);
+                }
             }
             break;
 
         case FurniturePhase::kExiting:
-            if (sit == 0 && !occupied) {
-                bool animationDriven = false;
-                const bool gotAnimationDriven = actor->GetGraphVariableBool(RE::BSFixedString("bAnimationDriven"), animationDriven);
-                if (!gotAnimationDriven || !animationDriven) {
-                    state.phase = FurniturePhase::kNone;
-                    state.stableMode = StablePoseMode::kNone;
-                    state.solved = {};
-                    state.solvedHeelHeight = 0.0f;
-                    state.hasBasePose = false;
-                    state.contactProbePending = false;
-                    state.contactProbeReason.clear();
-                    state.contactSolveIteration = 0;
-                    state.contactLastMeanDZ = 0.0f;
-                    state.contactLastMeanDistance = 0.0f;
-                    state.contactAwaitingPropagation = false;
-                    state.contactPropagationReferenceMeanZ = 0.0f;
-                    state.contactPropagationWaits = 0;
-                    state.contactSettleUntil = {};
-                    state.contactBestAbsError = std::numeric_limits<float>::max();
-                    state.contactBestSpine = 0.0f;
-                    state.contactBestValid = false;
-                    state.stablePoseVerifyPending = false;
-                    state.npcPoseSettleLastPose = {};
-                    state.npcPoseSettleHasLastPose = false;
-                    state.npcPoseSettleQuietSamples = 0;
-                    state.npcPoseSettleSamples = 0;
-                    state.npcChainHoldProbePending = false;
-                    state.npcChainHoldProbeStage = 0;
-                    state.npcVisualVerifyPending = false;
-                    state.npcVisualVerifyAttempts = 0;
-                    state.npcVisualVerifyReason.clear();
-                    spdlog::debug("Native phase {:08X}: exiting -> none by sitState=0", state.formID);
-                    SetCorrectionDirect(actor, state, false, "sitstate-0");
-                }
 
+            if (sit == 0u) {
+                FinalizeFurnitureExit(actor, state, "standing-state-0-fallback");
+            } else {
+                state.nextStateProbe = now + std::chrono::milliseconds(config_.stateProbeIntervalMs);
+                state.keepAliveUntil = now + std::chrono::milliseconds(config_.stateKeepAliveMs);
             }
             break;
 
@@ -4383,22 +4172,24 @@ namespace TMS::RMHeelFix
         default:
             state.stableMode = StablePoseMode::kNone;
             state.solved = {};
+            state.sittingEquipPending = false;
+            state.sittingEquipReleasing = false;
+            state.sittingEquipDirty = false;
+            state.sittingSeatAfterEquipment = false;
+            state.sittingPelvisSubmitted.reset();
+            state.sittingSeatPending = false;
+            state.sittingSeatReleaseAfterSettle = false;
+            state.sittingPelvisBlend = {};
             state.solvedHeelHeight = 0.0f;
-            state.contactProbePending = false;
-            state.contactProbeReason.clear();
-            state.contactSolveIteration = 0;
-            state.contactLastMeanDZ = 0.0f;
-            state.contactLastMeanDistance = 0.0f;
-            state.contactAwaitingPropagation = false;
-            state.contactPropagationReferenceMeanZ = 0.0f;
-            state.contactPropagationWaits = 0;
+
             state.contactSettleUntil = {};
-            state.contactBestAbsError = std::numeric_limits<float>::max();
-            state.contactBestSpine = 0.0f;
-            state.contactBestValid = false;
+
             state.contactSurfaceProbePending = false;
             state.contactSurfaceProbeAt = {};
+            state.contactSurfaceProbeStage = 0;
             state.contactSurfaceProbeLogged = false;
+            state.standingSurfaceSolve = {};
+            state.standingSurfaceReference = {};
             state.stablePoseVerifyPending = false;
             state.npcPoseSettleLastPose = {};
             state.npcPoseSettleHasLastPose = false;
@@ -4417,16 +4208,239 @@ namespace TMS::RMHeelFix
         state.keepAliveUntil = now + std::chrono::milliseconds(config_.stateKeepAliveMs);
     }
 
+    bool HeelFixManager::UsesPlayerSittingEquipment(RE::Actor* actor, const ActorState& state) const
+    {
+        return actor && actor->IsPlayerRef() && state.solved.valid &&
+            state.stableMode == StablePoseMode::kSitting && !state.carriageProbeSession &&
+            config_.enableAdvancedSitting && config_.enableLegIK &&
+            SEPostAnimationProbe::GetSingleton().IsInstalled() &&
+            (state.phase == FurniturePhase::kSeated || state.phase == FurniturePhase::kExiting) &&
+            static_cast<bool>(actor->GetOccupiedFurniture()) && !actor->IsOnMount();
+    }
+
+    SittingEquipment::Signature HeelFixManager::ReadSittingFootwear(RE::Actor* actor) const
+    {
+        if (!actor) return {};
+        const auto* feet = actor->GetWornArmor(RE::BGSBipedObjectForm::BipedObjectSlot::kFeet, false);
+        const auto heel = ReadHeelHeight(actor);
+        if (!feet) return {0, 0.0f, !heel || *heel <= config_.minHeelHeight};
+        return {feet->GetFormID(), heel && *heel > config_.minHeelHeight ? *heel : 0.0f, heel.has_value()};
+    }
+
+    void HeelFixManager::QueuePlayerSittingEquipment(RE::Actor* actor, ActorState& state)
+    {
+        if (!state.sittingEquipPending) {
+            state.sittingEquipEffort = SEPostAnimationProbe::GetSingleton().StoredSittingEffort();
+            state.sittingEquipDirty = false;
+        }
+        state.sittingEquipPending = true;
+        state.sittingEquipCandidateValid = false;
+        state.sittingEquipReleasing = false;
+        state.sittingEquipQuietSince = Clock::now();
+
+        if (state.sittingPelvisBlend.active) {
+            state.sittingPelvisBlend = {};
+            state.sittingSeatSolve = {};
+            state.sittingSeatReleaseAfterSettle = false;
+            state.sittingSeatNext = Clock::now() + std::chrono::milliseconds(350);
+            state.sittingSeatAfterEquipment = true;
+        }
+        spdlog::debug("SittingEquip HOLD {:08X}: shoe={:08X} heel={:.3f} pelvis={:.3f} effort={:.3f}",
+            actor->GetFormID(), state.sittingFootwear.footwear, state.heelHeight,
+            state.solved.sittingPelvisOffsetWorldZ, state.sittingEquipEffort);
+        Wake();
+    }
+
+    void HeelFixManager::RepairPlayerSittingEquipmentNodes(RE::Actor* actor, ActorState& state)
+    {
+        if (!niTransform_ || !actor || !actor->Get3D()) return;
+        const auto female = IsFemale(actor);
+        const auto expectedRoot = ResolveSharedRootCorrection(actor, state, state.solved.root, "sitting-equip", false);
+        const bool rootPresent = niTransform_->HasNodeTransformPosition(actor, false, female, kRootNode, kOurKey);
+        const auto rootStored = rootPresent ? niTransform_->GetNodeTransformPosition(actor, false, female, kRootNode, kOurKey) : SKEE::INiTransformInterface::Position{};
+        const bool rootMismatch = std::abs(expectedRoot) > kEpsilon ?
+            !rootPresent || std::abs(rootStored.z - expectedRoot) > 0.01f : rootPresent;
+        const auto internal = ReadHeelHeight(actor);
+        const bool rootReadable = state.heelHeight <= config_.minHeelHeight ||
+            (internal && std::abs(*internal - state.heelHeight) <= SittingEquipment::kHeelTolerance);
+        if (rootMismatch && rootReadable) {
+            if (std::abs(expectedRoot) > kEpsilon) {
+                SKEE::INiTransformInterface::Position pos{0.0f, 0.0f, expectedRoot};
+                niTransform_->AddNodeTransformPosition(actor, false, female, kRootNode, kOurKey, pos);
+            } else niTransform_->RemoveNodeTransformPosition(actor, false, female, kRootNode, kOurKey);
+        }
+        float drift = 0.0f;
+        const bool visualDrift = IsRootVisualOffsetOutOfSync(actor, &drift);
+        if (rootReadable && (rootMismatch || visualDrift)) {
+            niTransform_->UpdateNodeTransforms(actor, false, female, kRootNode);
+            SEPostAnimationProbe::GetSingleton().ForgetSittingVisualRootFallback();
+        }
+        const bool hasPelvis = niTransform_->HasNodeTransformPosition(actor, false, female, kPelvisNode, kOurKey);
+        const auto stored = hasPelvis ? niTransform_->GetNodeTransformPosition(actor, false, female, kPelvisNode, kOurKey) : SKEE::INiTransformInterface::Position{};
+        const auto expected = state.sittingPelvisSubmitted;
+        const bool pelvisMismatch = expected ? !hasPelvis ||
+            std::abs(stored.x - expected->x) > 0.02f || std::abs(stored.y - expected->y) > 0.02f ||
+            std::abs(stored.z - expected->z) > 0.02f : hasPelvis;
+        if (pelvisMismatch) {
+            if (expected) {
+                auto pos = *expected;
+                niTransform_->AddNodeTransformPosition(actor, false, female, kPelvisNode, kOurKey, pos);
+            } else niTransform_->RemoveNodeTransformPosition(actor, false, female, kPelvisNode, kOurKey);
+            niTransform_->UpdateNodeTransforms(actor, false, female, kPelvisNode);
+        }
+        state.transformPresent = HasOurCorrectionTransforms(actor);
+        state.correctionApplied = state.heelHeight > config_.minHeelHeight || state.transformPresent;
+        auto* root = actor->Get3D()->GetObjectByName(RE::BSFixedString(kRootNode));
+        spdlog::debug("SittingEquip VERIFY: rootKeyMismatch={} rootDrift={:.3f} pelvisKeyMismatch={} rootLocalZ={:.3f} expectedRoot={:.3f} internalReadable={} internal={:.3f} rootRepairAllowed={} policy=LOCAL_ONLY",
+            rootMismatch, drift, pelvisMismatch, root ? root->local.translate.z : 0.0f, expectedRoot,
+            internal.has_value(), internal.value_or(0.0f), rootReadable);
+    }
+
+    bool HeelFixManager::PlayerSittingEquipmentRootReady(RE::Actor* actor, const ActorState& state) const
+    {
+        if (!niTransform_ || !actor || !actor->Get3D()) return false;
+        const auto internal = ReadHeelHeight(actor);
+        const auto female = IsFemale(actor);
+        const bool has = niTransform_->HasNodeTransformPosition(actor, false, female, kRootNode, kOurKey);
+        const float stored = has ? niTransform_->GetNodeTransformPosition(actor, false, female, kRootNode, kOurKey).z : 0.0f;
+        const auto* root = actor->Get3D()->GetObjectByName(RE::BSFixedString(kRootNode));
+        return root && internal && SittingEquipment::RootReady(state.heelHeight, *internal, has, stored,
+            root->local.translate.z, kNPCVisualRootTolerance);
+    }
+
+    void HeelFixManager::AdvancePlayerSittingEquipment(RE::Actor* actor, ActorState& state, TimePoint now)
+    {
+        if (!UsesPlayerSittingEquipment(actor, state) || ReadRawSitSleepState(actor).value_or(0) != 3u ||
+            !actor->Get3D() || !niTransform_) return;
+        auto& probe = SEPostAnimationProbe::GetSingleton();
+        const auto observed = ReadSittingFootwear(actor);
+        if (!state.sittingEquipCandidateValid || !SittingEquipment::Same(observed, state.sittingEquipCandidate)) {
+            state.sittingEquipCandidate = observed;
+            state.sittingEquipCandidateValid = true;
+            state.sittingEquipQuietSince = now;
+            state.sittingEquipReleasing = false;
+            return;
+        }
+        if (!state.sittingEquipReleasing) {
+            const float quiet = std::chrono::duration<float, std::milli>(now - state.sittingEquipQuietSince).count();
+            const auto decision = SittingEquipment::Decide(state.sittingFootwear, observed, quiet, state.sittingEquipDirty);
+            if (decision == SittingEquipment::Decision::Wait) return;
+            if (decision == SittingEquipment::Decision::Keep) {
+                RepairPlayerSittingEquipmentNodes(actor, state);
+                state.sittingEquipPending = false;
+                state.sittingSeatNext = now + std::chrono::milliseconds(350);
+                spdlog::debug("SittingEquip KEEP: shoe={:08X} heel={:.3f} effort={:.3f} policy=keep-session",
+                    state.sittingFootwear.footwear, state.heelHeight, state.sittingEquipEffort);
+                return;
+            }
+            const float heel = !observed.readable && observed.footwear == state.sittingFootwear.footwear ?
+                state.heelHeight : observed.heel;
+            state.sittingFootwear = {observed.footwear, heel, observed.readable};
+            state.heelHeight = heel;
+            state.solvedHeelHeight = heel;
+            state.solved.root = -heel;
+            state.sittingEquipDirty = true;
+            state.sittingSeatPending = false;
+            state.sittingPelvisBlend = {};
+            state.sittingSeatReleaseAfterSettle = false;
+
+            RepairPlayerSittingEquipmentNodes(actor, state);
+
+            probe.ForgetSittingVisualRootFallback();
+            state.sittingEquipReleaseFrom = state.sittingEquipEffort;
+            state.sittingEquipPelvisFrom = state.solved.sittingPelvisOffsetWorldZ;
+            state.sittingEquipReleaseAt = now;
+            state.sittingEquipRootRetryAt = now + std::chrono::milliseconds(450);
+            state.sittingEquipRootChecks = 0;
+            state.sittingEquipReleasing = true;
+            spdlog::debug("SittingEquip RELEASE: shoe={:08X} heel={:.3f} quietMs={:.1f} fromEffort={:.3f} pelvis={:.3f} duration=450ms",
+                observed.footwear, heel, quiet, state.sittingEquipReleaseFrom, state.sittingEquipPelvisFrom);
+            return;
+        }
+        const float elapsed = std::chrono::duration<float, std::milli>(now - state.sittingEquipReleaseAt).count();
+        const bool finished = elapsed >= SittingPelvisBlend::kDurationMs;
+        if (state.heelHeight <= config_.minHeelHeight) {
+            const float next = SittingEquipment::Released(state.sittingEquipPelvisFrom, elapsed);
+            if ((finished && std::abs(state.solved.sittingPelvisOffsetWorldZ) > kEpsilon) ||
+                std::abs(next - state.solved.sittingPelvisOffsetWorldZ) >= SittingPelvisBlend::kWriteTolerance) {
+                if (!WritePlayerSittingPelvis(actor, state, next)) return;
+            }
+        }
+        state.sittingEquipEffort = SittingEquipment::Released(state.sittingEquipReleaseFrom, elapsed);
+        if (!finished) return;
+        if (now < state.sittingEquipRootRetryAt) return;
+        if (state.heelHeight > config_.minHeelHeight && !PlayerSittingEquipmentRootReady(actor, state)) {
+
+            if (state.sittingEquipRootChecks < 2) {
+                ++state.sittingEquipRootChecks;
+                RepairPlayerSittingEquipmentNodes(actor, state);
+                spdlog::debug("SittingEquip ROOT_WAIT: attempt={} policy=no-contact-rays", state.sittingEquipRootChecks);
+            } else if (state.sittingEquipRootChecks == 2) {
+                ++state.sittingEquipRootChecks;
+                spdlog::debug("SittingEquip ROOT_WAIT: repair-limit policy=read-only-until-root-ready");
+            }
+            state.sittingEquipRootRetryAt = now + std::chrono::milliseconds(350);
+            return;
+        }
+        RepairPlayerSittingEquipmentNodes(actor, state);
+        probe.FinishSittingEquipmentTransition();
+        state.sittingEquipPending = false;
+        state.sittingEquipReleasing = false;
+        state.sittingEquipDirty = false;
+        state.sittingSeatSolve = {};
+        state.sittingSeatRef = 0;
+        state.sittingSeatZ = 0.0f;
+        state.sittingSeatPending = state.heelHeight > config_.minHeelHeight;
+        state.sittingSeatAfterEquipment = state.sittingSeatPending;
+        state.sittingSeatNext = now + std::chrono::milliseconds(350);
+        spdlog::debug("SittingEquip COMPLETE: shoe={:08X} heel={:.3f} pelvis={:.3f} next={} policy=local-only",
+            state.sittingFootwear.footwear, state.heelHeight, state.solved.sittingPelvisOffsetWorldZ,
+            state.sittingSeatPending ? "seat-recheck" : "neutral");
+    }
+
     void HeelFixManager::ReconcileHeel(RE::Actor* actor, ActorState& state)
     {
+        if (UsesPlayerSittingEquipment(actor, state)) {
+            const auto observed = ReadSittingFootwear(actor);
+            if (!state.sittingEquipPending &&
+                (observed.footwear != state.sittingFootwear.footwear ||
+                 (observed.readable && std::abs(observed.heel - state.heelHeight) > SittingEquipment::kHeelTolerance))) {
+                QueuePlayerSittingEquipment(actor, state);
+            }
+            if (!state.sittingEquipPending && ReadRawSitSleepState(actor).value_or(0) == 3u && state.rechecksRemaining <= 1) {
+                RepairPlayerSittingEquipmentNodes(actor, state);
+            }
+            state.rootRecoveryPending = false;
+            if (state.rechecksRemaining > 0) --state.rechecksRemaining;
+            if (state.rechecksRemaining) state.nextRecheck = Clock::now() + std::chrono::milliseconds(config_.recheckIntervalMs);
+            else { state.pendingEquipmentVisualCheck = false; state.allowHeelClear = false; }
+            return;
+        }
         if (state.rootRecoveryPending) {
             ReapplyRootTransforms(actor, state, "equip-settle-recovery");
             state.rootRecoveryPending = false;
         }
 
-        const auto value = ReadHeelHeight(actor);
+        auto value = ReadHeelHeight(actor);
         const auto rawSit = ReadRawSitSleepState(actor).value_or(0);
-        const bool stableFurnitureState = rawSit == 3 || rawSit == 7;
+        const bool stableFurnitureState = IsStableFurnitureState(actor, rawSit);
+        const bool equipmentCheckSettled = state.pendingEquipmentVisualCheck &&
+            state.rechecksRemaining <= 1;
+
+        if (equipmentCheckSettled && (!value || *value <= config_.minHeelHeight) &&
+            state.heelHeight > config_.minHeelHeight) {
+            if (config_.debugLog) {
+                spdlog::debug("EquipGuard {:08X}: internal heel missing after settle; attempting RaceMenu refresh",
+                    state.formID);
+            }
+            FullRefreshRaceMenu(actor, state, "equip-guard-internal-recovery");
+            value = ReadHeelHeight(actor);
+            if (config_.debugLog && (!value || *value <= config_.minHeelHeight)) {
+                spdlog::debug(
+                    "EquipGuard {:08X}: internal heel still missing after recovery; preserving cached heel and waiting for a future update",
+                    state.formID);
+            }
+        }
         const bool hasHeel = value.has_value() && *value > config_.minHeelHeight;
 
         if (hasHeel) {
@@ -4453,11 +4467,8 @@ namespace TMS::RMHeelFix
                     RebuildSolver(state, mode, heelChanged || solvedHeelMismatch ? "heel-reconcile-hot-swap" : "heel-reconcile-solve");
                 }
 
-                const bool deferContactReconcile =
-                    !heelChanged && !solvedHeelMismatch &&
-                    (state.contactProbePending || state.contactAwaitingPropagation);
-                bool correctionMatches = deferContactReconcile;
-                if (state.solved.valid && !deferContactReconcile) {
+                bool correctionMatches = false;
+                if (state.solved.valid) {
                     auto rootPositionMatches = [&](float expected) {
                         const bool has = niTransform_->HasNodeTransformPosition(actor, false, female, kRootNode, kOurKey);
                         if (std::abs(expected) <= kEpsilon) {
@@ -4504,12 +4515,17 @@ namespace TMS::RMHeelFix
                     const char* leftLegacyKneeDriver = kLeftFootEndpointNode;
                     const char* rightLegacyKneeDriver = kRightFootEndpointNode;
                     const bool standingLean = config_.enableStandingLeanSolver && mode == StablePoseMode::kStandingLean;
-                    const float spine = standingLean ? state.solved.spine * config_.standingLeanSpineSign : 0.0f;
-                    const float lHip = sittingIK && state.solved.left.valid ? state.solved.left.hipDelta * config_.leftHipSign : 0.0f;
-                    const float rHip = sittingIK && state.solved.right.valid ? state.solved.right.hipDelta * config_.rightHipSign : 0.0f;
-                    const float lKnee = sittingIK && state.solved.left.valid ?
+                    const float spine = state.standingSpineBlendActive && actor->IsPlayerRef() ?
+                        state.standingSpineBlendCurrent :
+                        (standingLean ? state.solved.spine * config_.standingLeanSpineSign : 0.0f);
+                    const bool reconcilePostAnimOwnsPlayerLegs =
+                        SEPostAnimationProbe::GetSingleton().ShouldSuppressProductionLegs(actor) ||
+                        ReservePlayerSeatedLegsForPostAnimation(actor, sittingIK);
+                    const float lHip = !reconcilePostAnimOwnsPlayerLegs && sittingIK && state.solved.left.valid ? state.solved.left.hipDelta * config_.leftHipSign : 0.0f;
+                    const float rHip = !reconcilePostAnimOwnsPlayerLegs && sittingIK && state.solved.right.valid ? state.solved.right.hipDelta * config_.rightHipSign : 0.0f;
+                    const float lKnee = !reconcilePostAnimOwnsPlayerLegs && sittingIK && state.solved.left.valid ?
                         state.solved.left.kneeDelta * config_.leftKneeSign : 0.0f;
-                    const float rKnee = sittingIK && state.solved.right.valid ?
+                    const float rKnee = !reconcilePostAnimOwnsPlayerLegs && sittingIK && state.solved.right.valid ?
                         state.solved.right.kneeDelta * config_.rightKneeSign : 0.0f;
 
                     const float lFootWorldZ = standingLean && config_.enableStandingLeanFootLift ? state.solved.leftFootLiftWorldZ : 0.0f;
@@ -4548,12 +4564,32 @@ namespace TMS::RMHeelFix
                 }
 
                 if (!correctionMatches) {
+                    if (equipmentCheckSettled && config_.debugLog) {
+                        spdlog::debug(
+                            "EquipGuard {:08X}: stored correction mismatch; applying solver result",
+                            state.formID);
+                    }
                     ApplySolvedCorrection(actor, state, "heel-reconcile-change");
+                } else if (equipmentCheckSettled && !state.standingSpineBlendActive) {
+
+                    float rootDelta = 0.0f;
+                    if (IsRootVisualOffsetOutOfSync(actor, &rootDelta)) {
+                        if (config_.debugLog) {
+                            spdlog::debug(
+                                "EquipGuard {:08X}: root visual drift={:.3f}; root-only parity recovery",
+                                state.formID, rootDelta);
+                        }
+                        ReapplyRootTransforms(actor, state, "equip-guard-root-recovery");
+                    } else if (config_.debugLog && actor->IsPlayerRef()) {
+                        spdlog::debug(
+                            "EquipGuard {:08X}: correction unchanged; skipped redundant apply",
+                            state.formID);
+                    }
                 }
             } else if (state.phase == FurniturePhase::kNone && state.transformPresent) {
                 RemoveCorrection(actor, state, "heel-reconcile-standing");
             }
-            
+
         } else if (state.allowHeelClear && state.rechecksRemaining <= 1) {
             const bool hadHeel = state.heelHeight > kEpsilon;
             if (hadHeel) {
@@ -4566,9 +4602,20 @@ namespace TMS::RMHeelFix
                 state.keepAliveUntil = Clock::now();
             }
             state.solved = {};
+            state.sittingEquipPending = false;
+            state.sittingEquipReleasing = false;
+            state.sittingEquipDirty = false;
+            state.sittingSeatAfterEquipment = false;
+            state.sittingPelvisSubmitted.reset();
+            state.sittingSeatPending = false;
+            state.sittingSeatReleaseAfterSettle = false;
+            state.sittingPelvisBlend = {};
             state.solvedHeelHeight = 0.0f;
         }
 
+        if (equipmentCheckSettled) {
+            state.pendingEquipmentVisualCheck = false;
+        }
         if (state.rechecksRemaining > 0) {
             --state.rechecksRemaining;
         }
@@ -4579,10 +4626,186 @@ namespace TMS::RMHeelFix
         }
     }
 
+    bool HeelFixManager::WritePlayerSittingPelvis(RE::Actor* actor, ActorState& state, float worldZ)
+    {
+        if (!actor || !actor->IsPlayerRef() || !niTransform_ || !actor->Get3D() || !std::isfinite(worldZ)) {
+            return false;
+        }
+        const bool female = IsFemale(actor);
+        if (std::abs(worldZ) > kEpsilon) {
+            auto* object = actor->Get3D()->GetObjectByName(RE::BSFixedString(kPelvisNode));
+            auto* parent = object ? object->parent : nullptr;
+            if (!parent || !std::isfinite(parent->world.scale) || std::abs(parent->world.scale) <= kEpsilon) {
+                return false;
+            }
+            const RE::NiPoint3 worldDelta{ 0.0f, 0.0f, worldZ };
+            RE::NiPoint3 localDelta = parent->world.rotate.Transpose() * worldDelta;
+            localDelta.x /= parent->world.scale;
+            localDelta.y /= parent->world.scale;
+            localDelta.z /= parent->world.scale;
+            if (!std::isfinite(localDelta.x) || !std::isfinite(localDelta.y) || !std::isfinite(localDelta.z)) {
+                return false;
+            }
+            SKEE::INiTransformInterface::Position pos{ localDelta.x, localDelta.y, localDelta.z };
+            niTransform_->AddNodeTransformPosition(actor, false, female, kPelvisNode, kOurKey, pos);
+            state.sittingPelvisSubmitted = pos;
+        } else if (niTransform_->HasNodeTransformPosition(actor, false, female, kPelvisNode, kOurKey)) {
+            niTransform_->RemoveNodeTransformPosition(actor, false, female, kPelvisNode, kOurKey);
+        }
+        niTransform_->UpdateNodeTransforms(actor, false, female, kPelvisNode);
+        if (std::abs(worldZ) <= kEpsilon) state.sittingPelvisSubmitted.reset();
+
+        state.solved.sittingPelvisOffsetWorldZ = worldZ;
+        state.transformPresent = HasOurCorrectionTransforms(actor);
+        state.correctionApplied = true;
+        return true;
+    }
+
+    void HeelFixManager::AdvancePlayerSittingPelvisBlend(RE::Actor* actor, ActorState& state, TimePoint now)
+    {
+        auto& blend = state.sittingPelvisBlend;
+        const float elapsed = std::chrono::duration<float, std::milli>(now - state.sittingPelvisBlendStartedAt).count();
+        const auto next = SittingPelvisBlend::Sample(blend, elapsed);
+        const float current = state.solved.sittingPelvisOffsetWorldZ;
+        auto logProgress = [&](const char* stage) {
+            if (!config_.debugLog) return;
+            auto* root = actor->Get3D();
+            auto* left = root ? root->GetObjectByName(RE::BSFixedString(kLeftThighNode)) : nullptr;
+            auto* right = root ? root->GetObjectByName(RE::BSFixedString(kRightThighNode)) : nullptr;
+            const float hipGap = left && right ? SittingSeatSolve::HipCenterGap(
+                left->world.translate.z, right->world.translate.z, state.sittingSeatZ) : 0.0f;
+            spdlog::debug("P4.3 PelvisBlend {} {:08X}: elapsed={:.1f} current={:.3f} target={:.3f} hipValid={} hipGap={:.3f}",
+                stage, state.formID, elapsed, state.solved.sittingPelvisOffsetWorldZ, blend.target,
+                left && right, hipGap);
+        };
+        const auto occupied = actor->GetOccupiedFurniture().get();
+        auto abortToNeutral = [&](const char* reason) {
+            if (!WritePlayerSittingPelvis(actor, state, 0.0f)) return;
+            if (!state.sittingSeatAfterEquipment) niTransform_->UpdateNodeAllTransforms(actor);
+            blend = {};
+            state.sittingSeatReleaseAfterSettle = true;
+            state.sittingSeatNext = Clock::now() + std::chrono::milliseconds(350);
+            spdlog::debug("P4.3 PelvisBlend ABORT {:08X}: reason={} fallback=neutral", state.formID, reason);
+        };
+        if (!occupied || (state.sittingSeatRef && occupied->GetFormID() != state.sittingSeatRef)) {
+            abortToNeutral("changed-seat");
+            return;
+        }
+
+        if (!blend.midpointLogged && elapsed >= SittingPelvisBlend::kDurationMs * 0.5f && !next.finished) {
+            blend.midpointLogged = true;
+            logProgress("MID");
+        }
+        if (next.finished || std::abs(next.offset - current) >= SittingPelvisBlend::kWriteTolerance) {
+            if (!WritePlayerSittingPelvis(actor, state, next.offset)) {
+
+                abortToNeutral("invalid-driver");
+                return;
+            }
+        }
+        if (next.finished) {
+
+            logProgress("COMPLETE");
+            if (!state.sittingSeatAfterEquipment) niTransform_->UpdateNodeAllTransforms(actor);
+            blend = {};
+            state.sittingSeatNext = Clock::now() + std::chrono::milliseconds(350);
+        }
+    }
+
+    void HeelFixManager::AdvancePlayerSittingSeat(RE::Actor* actor, ActorState& state, TimePoint now)
+    {
+        if (state.sittingEquipPending || !state.sittingSeatPending || !actor || !actor->IsPlayerRef() ||
+            state.phase != FurniturePhase::kSeated || state.stableMode != StablePoseMode::kSitting ||
+            ReadRawSitSleepState(actor).value_or(0) != 3 || !actor->GetOccupiedFurniture() || actor->IsOnMount()) {
+            return;
+        }
+        if (state.sittingPelvisBlend.active) {
+            if (!actor->Get3D() || !niTransform_) return;
+            AdvancePlayerSittingPelvisBlend(actor, state, now);
+            return;
+        }
+        if (now < state.sittingSeatNext) return;
+        if (state.sittingSeatAfterEquipment && !PlayerSittingEquipmentRootReady(actor, state)) {
+
+            QueuePlayerSittingEquipment(actor, state);
+            state.sittingEquipDirty = true;
+            return;
+        }
+        if (state.sittingSeatReleaseAfterSettle) {
+            state.sittingSeatPending = false;
+            state.sittingSeatAfterEquipment = false;
+            state.sittingSeatReleaseAfterSettle = false;
+            spdlog::debug("P4.2 SeatReady {:08X}: offset=0.000 policy=neutral-settled", state.formID);
+            return;
+        }
+        auto* player = RE::PlayerCharacter::GetSingleton();
+        const auto sample = SEPostAnimationProbe::SampleSittingSeat(player, "pelvis-solve");
+        const auto occupied = actor->GetOccupiedFurniture().get();
+        const bool sameSeat = sample.confirmed && occupied && sample.refID == occupied->GetFormID() &&
+            (!state.sittingSeatRef || (state.sittingSeatRef == sample.refID &&
+                std::abs(state.sittingSeatZ - sample.seatZ) <= 1.0f));
+        if (sameSeat && !state.sittingSeatRef) {
+            state.sittingSeatRef = sample.refID;
+            state.sittingSeatZ = sample.seatZ;
+        }
+        const float current = state.solved.sittingPelvisOffsetWorldZ;
+        const auto decision = SittingSeatSolve::Next(state.sittingSeatSolve, current,
+            sample.gap, sample.scale, sameSeat && niTransform_ && state.solved.valid);
+        const float target = SittingSeatSolve::kReferenceGap * sample.scale / SittingSeatSolve::kReferenceScale;
+        spdlog::debug("P4.2 SeatSolve {:08X}: confirmed={} ref={:08X} seatZ={:.3f} scale={:.4f} gap={:.3f} feedback=hip-center targetGap={:.3f} from={:.3f} target={:.3f} moves={} finished={} reason={}",
+            state.formID, sameSeat, sample.refID, sample.seatZ, sample.scale, sample.gap, target,
+            current, decision.offset, state.sittingSeatSolve.moves, decision.finished, decision.reason);
+        if (std::abs(decision.offset - current) > kEpsilon) {
+            state.sittingPelvisBlend = SittingPelvisBlend::Begin(current, decision.offset);
+            state.sittingPelvisBlendStartedAt = Clock::now();
+            state.sittingSeatReleaseAfterSettle = decision.finished;
+            spdlog::debug("P4.3 PelvisBlend START {:08X}: from={:.3f} target={:.3f} duration={}ms hipGap={:.3f} finalDecision={}",
+                state.formID, current, decision.offset, SittingPelvisBlend::kDurationMs, sample.gap, decision.finished);
+            return;
+        }
+        state.sittingSeatPending = false;
+        state.sittingSeatAfterEquipment = false;
+        spdlog::debug("P4.2 SeatReady {:08X}: offset={:.3f} reason={}", state.formID, current, decision.reason);
+    }
+
     void HeelFixManager::TickMainThread()
     {
+        if (!runtimeEnabled_.load(std::memory_order_acquire)) {
+            tickNeeded_.store(false, std::memory_order_release);
+            return;
+        }
         const auto now = Clock::now();
         bool needMore = false;
+
+        if (!niTransform_ && raceMenuRetryPending_) {
+            if (now >= nextRaceMenuRetry_) {
+                ++raceMenuRetryAttempts_;
+                if (AcquireRaceMenu()) {
+                    raceMenuRetryPending_ = false;
+                    spdlog::info(
+                        "RaceMenu/SKEE interface acquired during late retry attempt {}",
+                        raceMenuRetryAttempts_);
+                    if (actorUpdateManager_ && !attachmentObserverRegistered_) {
+                        actorUpdateManager_->AddInterface(static_cast<SKEE::IAddonAttachmentInterface*>(this));
+                        attachmentObserverRegistered_ = true;
+                        spdlog::info("Registered RaceMenu ArmorAddon attachment observer after late retry");
+                    }
+
+                    OnPostLoadGame();
+                    return;
+                }
+
+                if (now >= raceMenuRetryDeadline_) {
+                    raceMenuRetryPending_ = false;
+                    spdlog::warn(
+                        "RaceMenu/SKEE interface still unavailable after {} late retries; native RaceMenu transform layer remains disabled for this load. Auto Shoe Contact continues independently.",
+                        raceMenuRetryAttempts_);
+                } else {
+                    nextRaceMenuRetry_ = now + std::chrono::milliseconds(750);
+                }
+            }
+            needMore = raceMenuRetryPending_;
+        }
 
         for (auto it = states_.begin(); it != states_.end();) {
             auto& state = it->second;
@@ -4610,9 +4833,32 @@ namespace TMS::RMHeelFix
                 ReconcileHeel(actor, state);
             }
 
-            if ((state.phase == FurniturePhase::kEntering || state.phase == FurniturePhase::kExiting) &&
-                now >= state.nextStateProbe) {
-                EvaluateFurnitureParity(actor, state, "timer-probe", false);
+            if (state.phase != FurniturePhase::kNone && now >= state.nextStateProbe) {
+
+                const auto rawSit = ReadRawSitSleepState(actor);
+                if (rawSit && *rawSit == 4u && state.phase != FurniturePhase::kExiting) {
+                    const auto previousPhase = state.phase;
+                    state.phase = FurniturePhase::kExiting;
+                    if (state.carriageProbeSession) {
+                        state.carriageExitStateAt = now;
+                        LogCarriageProbe(actor, state, "sitstate-4-exit-start-tick");
+                    }
+                    state.phaseStarted = now;
+                    state.nextStateProbe = now + std::chrono::milliseconds(config_.stateProbeIntervalMs);
+                    state.keepAliveUntil = now + std::chrono::milliseconds(config_.stateKeepAliveMs);
+                    if (config_.debugLog) {
+                        spdlog::debug(
+                            "FurnitureExitHold {:08X}: reason=exit-state-4 previousPhase={} policy=HOLD_UNTIL_FURNITURE_EVENT",
+                            state.formID, PhaseName(previousPhase));
+                    }
+                } else if (rawSit && *rawSit == 0u) {
+                    FinalizeFurnitureExit(actor, state, "standing-state-0-fallback");
+                } else if (state.phase == FurniturePhase::kEntering || state.phase == FurniturePhase::kExiting) {
+                    EvaluateFurnitureParity(actor, state, "timer-probe", false);
+                } else {
+                    state.nextStateProbe = now + std::chrono::milliseconds(config_.stateProbeIntervalMs);
+                    state.keepAliveUntil = now + std::chrono::milliseconds(config_.stateKeepAliveMs);
+                }
             }
 
             if (state.stablePoseVerifyPending && now >= state.stablePoseVerifyAt) {
@@ -4636,11 +4882,22 @@ namespace TMS::RMHeelFix
                 RunSneakProbeSeries(actor, state);
             }
 
-            if (state.contactProbePending && now >= state.contactProbeAt) {
-                LogStandingContactProbe(actor, state);
+            if (state.carriageProbeSession) {
+                AdvanceCarriageProbe(actor, state, now);
             }
 
-            if (state.contactSurfaceProbePending && now >= state.contactSurfaceProbeAt) {
+            if (state.standingSpineBlendActive) {
+                AdvanceStandingSpineBlend(actor, state, now);
+            }
+
+            if (actor->IsPlayerRef() && state.sittingEquipPending) {
+                AdvancePlayerSittingEquipment(actor, state, now);
+            }
+            if (actor->IsPlayerRef() && state.sittingSeatPending) {
+                AdvancePlayerSittingSeat(actor, state, now);
+            }
+
+            if (!state.standingSpineBlendActive && state.contactSurfaceProbePending && now >= state.contactSurfaceProbeAt) {
                 RunContactSurfaceProbe(actor, state);
             }
 
@@ -4650,13 +4907,15 @@ namespace TMS::RMHeelFix
             if (!actor->IsPlayerRef() ||
                 state.rechecksRemaining > 0 ||
                 state.phase == FurniturePhase::kEntering ||
+                state.phase == FurniturePhase::kSeated ||
                 state.phase == FurniturePhase::kExiting ||
                 state.stablePoseVerifyPending ||
                 state.npcVisualVerifyPending ||
                 state.npcChainHoldProbePending ||
                 state.sneakSeriesPending ||
-                state.contactProbePending ||
                 state.contactSurfaceProbePending ||
+                state.standingSpineBlendActive ||
+                state.carriageProbeSession ||
                 keepSneakWatchAlive ||
                 now < state.keepAliveUntil) {
                 needMore = true;
@@ -4681,12 +4940,32 @@ namespace TMS::RMHeelFix
 
     void HeelFixManager::OnPostLoadGame()
     {
-        if (!niTransform_ && AcquireRaceMenu()) {
-            spdlog::info("RaceMenu/SKEE interface acquired during post-load retry");
-            if (actorUpdateManager_ && !attachmentObserverRegistered_) {
-                actorUpdateManager_->AddInterface(static_cast<SKEE::IAddonAttachmentInterface*>(this));
-                attachmentObserverRegistered_ = true;
-                spdlog::info("Registered RaceMenu ArmorAddon attachment observer");
+        if (!runtimeEnabled_.load(std::memory_order_acquire)) {
+            for (auto& [formID, state] : states_) {
+                if (auto* actor = RE::TESForm::LookupByID<RE::Actor>(formID)) {
+                    CleanupOurTransforms(actor, true);
+                    actor->RemoveAnimationGraphEventSink(this);
+                }
+            }
+            states_.clear();
+            tickNeeded_.store(false, std::memory_order_release);
+            return;
+        }
+        if (!niTransform_) {
+            if (AcquireRaceMenu()) {
+                raceMenuRetryPending_ = false;
+                spdlog::info("RaceMenu/SKEE interface acquired during post-load retry");
+                if (actorUpdateManager_ && !attachmentObserverRegistered_) {
+                    actorUpdateManager_->AddInterface(static_cast<SKEE::IAddonAttachmentInterface*>(this));
+                    attachmentObserverRegistered_ = true;
+                    spdlog::info("Registered RaceMenu ArmorAddon attachment observer");
+                }
+            } else {
+                raceMenuRetryPending_ = true;
+                nextRaceMenuRetry_ = Clock::now() + std::chrono::milliseconds(500);
+                raceMenuRetryDeadline_ = Clock::now() + std::chrono::seconds(15);
+                raceMenuRetryAttempts_ = 0;
+                Wake();
             }
         }
         if (adultSceneSuspended_.load(std::memory_order_acquire)) {
@@ -4701,7 +4980,7 @@ namespace TMS::RMHeelFix
         }
 
         if (niTransform_->UsesLegacyV2()) {
-             
+
             spdlog::info("PostLoad: legacy v2 preserves transforms until normal refresh");
         } else {
             CleanupOurTransforms(player, true);
@@ -4716,7 +4995,7 @@ namespace TMS::RMHeelFix
 
         const bool occupied = static_cast<bool>(player->GetOccupiedFurniture());
         const auto sit = ReadRawSitSleepState(player).value_or(0);
-        if (occupied && (sit == 3 || sit == 7)) {
+        if (IsStableFurnitureState(player, sit)) {
             state.phase = FurniturePhase::kSeated;
             state.stableMode = StablePoseMode::kNone;
         } else if (occupied) {
@@ -4751,28 +5030,78 @@ namespace TMS::RMHeelFix
             return;
         }
         auto& state = *statePtr;
+        const bool footwear = IsFootwearForm(armorID);
+        if (UsesPlayerSittingEquipment(actor, state)) {
+            const auto observed = ReadSittingFootwear(actor);
+            if (state.sittingEquipPending && !state.sittingEquipReleasing && footwear && armorID == observed.footwear) {
+                state.sittingEquipCandidateValid = false;
+            }
+            if (!state.sittingEquipPending && (observed.footwear != state.sittingFootwear.footwear ||
+                (observed.readable && std::abs(observed.heel - state.heelHeight) > SittingEquipment::kHeelTolerance))) {
+                QueuePlayerSittingEquipment(actor, state);
+            }
+            state.pendingEquipmentVisualCheck = true;
+            ScheduleReconcile(actor, false);
+            return;
+        }
+        if (!footwear) {
+
+            state.pendingEquipmentVisualCheck = true;
+            ScheduleReconcile(actor, false);
+            if (config_.debugLog && config_.verboseDebugLog && actor->IsPlayerRef()) {
+                spdlog::debug("EquipGuard {:08X}: non-footwear ArmorAddon {:08X}; verify-only",
+                    state.formID, armorID);
+            }
+            return;
+        }
+
+        const auto* wornFeet = actor->GetWornArmor(RE::BGSBipedObjectForm::BipedObjectSlot::kFeet, false);
+        const RE::FormID wornFeetID = wornFeet ? wornFeet->GetFormID() : 0;
+        if (wornFeetID != armorID) {
+
+            state.pendingEquipmentVisualCheck = true;
+            ScheduleReconcile(actor, false);
+            if (config_.debugLog && actor->IsPlayerRef()) {
+                spdlog::debug(
+                    "EquipGuard {:08X}: footwear ArmorAddon {:08X}, wornFeet={:08X}; stale/not-worn verify-only",
+                    state.formID, armorID, wornFeetID);
+            }
+            return;
+        }
+
+        const float oldHeel = state.heelHeight;
+        const auto heel = ReadHeelHeight(actor);
+        const bool readableHeel = heel && std::isfinite(*heel) && *heel > config_.minHeelHeight;
+        const bool heelChanged = readableHeel && std::abs(*heel - oldHeel) > kEpsilon;
+        if (!heelChanged) {
+
+            state.pendingEquipmentVisualCheck = true;
+            ScheduleReconcile(actor, false);
+            if (config_.debugLog && actor->IsPlayerRef()) {
+                if (readableHeel && config_.verboseDebugLog) {
+                    spdlog::debug(
+                        "EquipGuard {:08X}: footwear ArmorAddon {:08X}, wornFeet={:08X}, heel={:.3f} cached={:.3f}; unchanged verify-only",
+                        state.formID, armorID, wornFeetID, *heel, oldHeel);
+                } else if (!readableHeel) {
+                    spdlog::debug(
+                        "EquipGuard {:08X}: footwear ArmorAddon {:08X}, wornFeet={:08X}, internal=missing cached={:.3f}; deferred verify-only",
+                        state.formID, armorID, wornFeetID, oldHeel);
+                }
+            }
+            return;
+        }
+
+        state.heelHeight = *heel;
+        if (config_.debugLog) {
+            spdlog::debug(
+                "EquipGuard {:08X}: footwear ArmorAddon {:08X}, wornFeet={:08X}, heel change {:.3f}->{:.3f}; immediate heel path",
+                state.formID, armorID, wornFeetID, oldHeel, state.heelHeight);
+        }
         RefreshAnimationSink(actor);
         ReapplyRootTransforms(actor, state, "attach");
 
-        auto heel = ReadHeelHeight(actor);
-        const bool footwear = IsFootwearForm(armorID);
-        if ((!heel || *heel <= config_.minHeelHeight) && !footwear && state.heelHeight > config_.minHeelHeight) {
-            FullRefreshRaceMenu(actor, state, "accessory-missing-internal");
-            heel = ReadHeelHeight(actor);
-        }
-
-        bool heelChanged = false;
-        float oldHeel = state.heelHeight;
-        if (heel && *heel > config_.minHeelHeight) {
-            state.heelHeight = *heel;
-            heelChanged = std::abs(oldHeel - state.heelHeight) > kEpsilon;
-            if (heelChanged) {
-                spdlog::debug("Heel {:08X}: {:.3f} -> {:.3f} after ArmorAddon attach", state.formID, oldHeel, state.heelHeight);
-            }
-        }
-
         const auto rawSit = ReadRawSitSleepState(actor).value_or(0);
-        const bool stableFurnitureState = rawSit == 3 || rawSit == 7;
+        const bool stableFurnitureState = IsStableFurnitureState(actor, rawSit);
 
         if (state.correctionApplied && state.heelHeight > config_.minHeelHeight) {
             if (heelChanged && stableFurnitureState) {
@@ -4794,8 +5123,6 @@ namespace TMS::RMHeelFix
             } else if (heelChanged && !stableFurnitureState) {
 
                 ApplyCorrection(actor, state, state.solved.root, "post-attach-maintain-exit");
-            } else {
-                ApplySolvedCorrection(actor, state, "post-attach-maintain");
             }
         }
 
@@ -4823,7 +5150,7 @@ namespace TMS::RMHeelFix
 
         const auto actorID = actor->GetFormID();
         const auto armorID = armor ? armor->GetFormID() : RE::FormID{ 0 };
-        if (config_.debugLog && actor->IsPlayerRef()) {
+        if (config_.debugLog && config_.verboseDebugLog && actor->IsPlayerRef()) {
             spdlog::debug("ArmorAddon OnAttach {:08X}: armor={:08X}; queueing root parity recovery", actorID, armorID);
         }
 
@@ -4853,7 +5180,54 @@ namespace TMS::RMHeelFix
             return RE::BSEventNotifyControl::kContinue;
         }
         auto& state = *statePtr;
-        state.rootRecoveryPending = true;
+
+        if (UsesPlayerSittingEquipment(actor, state)) {
+            if (footwear) QueuePlayerSittingEquipment(actor, state);
+            state.pendingEquipmentVisualCheck = true;
+            ScheduleReconcile(actor, false);
+            if (config_.debugLog) spdlog::debug("SittingEquip EVENT: form={:08X} equipped={} footwear={} policy=deferred-local-only",
+                event->baseObject, event->equipped, footwear);
+            return RE::BSEventNotifyControl::kContinue;
+        }
+
+        if (footwear && !event->equipped) {
+            CleanupOurTransforms(actor, true);
+            state.heelHeight = 0.0f;
+            state.correctionApplied = false;
+            state.transformPresent = false;
+            state.hasBasePose = false;
+            state.basePose = {};
+            state.solved = {};
+            state.sittingEquipPending = false;
+            state.sittingEquipReleasing = false;
+            state.sittingEquipDirty = false;
+            state.sittingSeatAfterEquipment = false;
+            state.sittingPelvisSubmitted.reset();
+            state.sittingSeatPending = false;
+            state.sittingSeatReleaseAfterSettle = false;
+            state.sittingPelvisBlend = {};
+            state.solvedHeelHeight = 0.0f;
+            state.stableMode = StablePoseMode::kNone;
+
+            state.contactSurfaceProbePending = false;
+            if (actor->IsPlayerRef()) {
+                state.standingSpineBlendActive = false;
+                state.contactSurfaceProbeLogged = false;
+                state.contactSurfaceProbeStage = 0;
+                state.standingSurfaceSolve = {};
+                state.standingSurfaceReference = {};
+            }
+            if (config_.debugLog || actor->IsPlayerRef()) {
+                spdlog::debug("Heel {:08X}: footwear unequipped -> immediate zero/transform cleanup", actor->GetFormID());
+            }
+        }
+
+        if (footwear) {
+            state.rootRecoveryPending = true;
+        } else {
+
+            state.pendingEquipmentVisualCheck = true;
+        }
         ScheduleReconcile(actor, footwear);
         if (config_.debugLog || actor->IsPlayerRef()) {
             spdlog::debug("EquipEvent {:08X}: form={:08X}, equipped={}, footwear={}",
@@ -4886,26 +5260,34 @@ namespace TMS::RMHeelFix
 
         if (type == RE::TESFurnitureEvent::FurnitureEventType::kEnter) {
             LogFurnitureTarget(actor, state, event->targetFurniture.get(), "ENTER");
+            state.standingSpineBlendStarted = false;
+            state.standingSpineBlendActive = false;
+            state.standingSpineBlendStartedAt = {};
+            state.standingSpineBlendFrom = 0.0f;
+            state.standingSpineBlendTarget = 0.0f;
+            state.standingSpineBlendCurrent = 0.0f;
             state.hasBasePose = false;
             state.basePose = {};
             state.solved = {};
+            state.sittingEquipPending = false;
+            state.sittingEquipReleasing = false;
+            state.sittingEquipDirty = false;
+            state.sittingSeatAfterEquipment = false;
+            state.sittingPelvisSubmitted.reset();
+            state.sittingSeatPending = false;
+            state.sittingSeatReleaseAfterSettle = false;
+            state.sittingPelvisBlend = {};
             state.solvedHeelHeight = 0.0f;
             state.stableMode = StablePoseMode::kNone;
-            state.contactProbePending = false;
-            state.contactProbeReason.clear();
-            state.contactSolveIteration = 0;
-            state.contactLastMeanDZ = 0.0f;
-            state.contactLastMeanDistance = 0.0f;
-            state.contactAwaitingPropagation = false;
-            state.contactPropagationReferenceMeanZ = 0.0f;
-            state.contactPropagationWaits = 0;
+
             state.contactSettleUntil = {};
-            state.contactBestAbsError = std::numeric_limits<float>::max();
-            state.contactBestSpine = 0.0f;
-            state.contactBestValid = false;
+
             state.contactSurfaceProbePending = false;
             state.contactSurfaceProbeAt = {};
+            state.contactSurfaceProbeStage = 0;
             state.contactSurfaceProbeLogged = false;
+            state.standingSurfaceSolve = {};
+            state.standingSurfaceReference = {};
             state.stablePoseVerifyPending = false;
             state.npcPoseSettleStartedAt = {};
             state.npcPoseSettleLastPose = {};
@@ -4914,6 +5296,25 @@ namespace TMS::RMHeelFix
             state.npcPoseSettleSamples = 0;
             state.npcChainHoldProbePending = false;
             state.npcChainHoldProbeStage = 0;
+            state.carriageProbeSession = actor->IsPlayerRef() &&
+                state.furnitureBaseID == kObservedCarriagePassengerBase;
+            state.carriageRootIsolationSession = state.carriageProbeSession &&
+                carriageRootIsolationRequested_.load(std::memory_order_acquire);
+            state.carriageAfterExit = false;
+            state.carriageEnteredAt = now;
+            state.carriageExitStateAt = {};
+            state.carriageNextSample = now + kCarriageProbeEnterInterval;
+            state.carriageSampleCount = 0;
+            state.carriageAfterExitCount = 0;
+            state.carriagePreviousSit = 0xFFFFFFFFu;
+            state.carriagePreviousPhase = FurniturePhase::kNone;
+            if (state.carriageProbeSession && config_.debugLog) {
+                spdlog::debug("CarriageProbe SESSION_START {:08X}: ref={:08X} base={:08X} "
+                    "rootIsolation={} requestedForNext={} mode=latched-on-enter",
+                    state.formID, state.furnitureRefID, state.furnitureBaseID,
+                    state.carriageRootIsolationSession,
+                    carriageRootIsolationRequested_.load(std::memory_order_acquire));
+            }
             state.phase = FurniturePhase::kEntering;
             state.phaseStarted = now;
             state.nextStateProbe = now;
@@ -4921,36 +5322,34 @@ namespace TMS::RMHeelFix
             state.keepAliveUntil = now + std::chrono::milliseconds(config_.stateKeepAliveMs);
 
             SetCorrectionDirect(actor, state, false, "furniture-enter-no-fix");
+            LogCarriageProbe(actor, state, "furniture-enter");
             LogParityProbe(actor, state, "Furniture ENTER");
             spdlog::debug("Furniture ENTER {:08X}; phase=entering cachedHeel={:.3f}", state.formID, state.heelHeight);
             Wake();
         } else if (type == RE::TESFurnitureEvent::FurnitureEventType::kExit) {
-            
             LogFurnitureTarget(actor, state, event->targetFurniture.get(), "EXIT");
-            state.phase = FurniturePhase::kExiting;
-            state.contactProbePending = false;
-            state.contactProbeReason.clear();
-            state.contactSolveIteration = 0;
-            state.contactAwaitingPropagation = false;
-            state.contactPropagationWaits = 0;
-            state.contactBestValid = false;
-            state.contactSurfaceProbePending = false;
-            state.contactSurfaceProbeAt = {};
-            state.contactSurfaceProbeLogged = false;
-            state.stablePoseVerifyPending = false;
-            state.npcPoseSettleLastPose = {};
-            state.npcPoseSettleHasLastPose = false;
-            state.npcPoseSettleQuietSamples = 0;
-            state.npcPoseSettleSamples = 0;
-            state.npcChainHoldProbePending = false;
-            state.npcChainHoldProbeStage = 0;
-            state.phaseStarted = now;
-            state.nextStateProbe = now;
-            state.mtStateCount = 0;
-            state.keepAliveUntil = now + std::chrono::milliseconds(config_.stateKeepAliveMs);
-
             LogParityProbe(actor, state, "Furniture EXIT");
-            spdlog::debug("Furniture EXIT {:08X}; phase=exiting keeping furniture correction", state.formID);
+
+            if (state.phase != FurniturePhase::kNone || state.correctionApplied || state.transformPresent ||
+                HasOurCorrectionTransforms(actor)) {
+                FinalizeFurnitureExit(actor, state, "furniture-event-exit");
+            } else {
+
+                SEPostAnimationProbe::GetSingleton().OnFurnitureExit(actor, "furniture-event-exit-already-restored");
+                ReapplyRootTransforms(actor, state, "furniture-event-exit-already-restored");
+                if (!actor->IsPlayerRef()) {
+                    RequestNPCTransformRefresh(actor, state, "furniture-event-exit-already-restored");
+                    ScheduleNPCVisualVerify(state, "furniture-event-exit-already-restored", true);
+                }
+                if (config_.debugLog) {
+                    spdlog::debug(
+                        "Furniture EXIT {:08X}; already restored by fallback; event cleanup/reassert only",
+                        state.formID);
+                }
+            }
+            state.phaseStarted = now;
+            state.nextStateProbe = now + std::chrono::milliseconds(config_.stateProbeIntervalMs);
+            state.keepAliveUntil = now + std::chrono::milliseconds(config_.stateKeepAliveMs);
             Wake();
         }
 
@@ -4976,11 +5375,14 @@ namespace TMS::RMHeelFix
         }
         auto& state = *statePtr;
         RefreshAnimationSink(actor);
-        if (state.correctionApplied && state.heelHeight > config_.minHeelHeight) {
-            ApplySolvedCorrection(actor, state, "NiNodeUpdate-maintain");
-        } else if (state.phase == FurniturePhase::kNone) {
-            ReapplyRootTransforms(actor, state, "NiNodeUpdate");
+        if (UsesPlayerSittingEquipment(actor, state) && !state.sittingEquipPending) {
+            const auto observed = ReadSittingFootwear(actor);
+            if (observed.footwear != state.sittingFootwear.footwear ||
+                (observed.readable && std::abs(observed.heel - state.heelHeight) > SittingEquipment::kHeelTolerance))
+                QueuePlayerSittingEquipment(actor, state);
         }
+
+        state.pendingEquipmentVisualCheck = true;
         ScheduleReconcile(actor, false);
         return RE::BSEventNotifyControl::kContinue;
     }
@@ -5012,7 +5414,8 @@ namespace TMS::RMHeelFix
             tag == "EndAnimatedCamera" ||
             tag.find("AnimatedCamera") != std::string_view::npos ||
             tag.find("CameraDelta") != std::string_view::npos;
-        if (animatedCameraEvent && config_.debugLog && actor->IsPlayerRef()) {
+        if (animatedCameraEvent && config_.debugLog && actor->IsPlayerRef() &&
+            (config_.enableCameraProbe || config_.verboseDebugLog)) {
             spdlog::debug(
                 "AnimatedCameraEvent {:08X}: tag='{}' phase={} mode={} heel={:.3f} correction={}",
                 state.formID,

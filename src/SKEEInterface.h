@@ -1,4 +1,13 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 cashboxs (original project material only)
+// Dynamic RM Heel Fix. GPLv3 Section 7 terms: see ADDITIONAL_TERMS.md.
+// Third-party material retains its own terms; see THIRD_PARTY_NOTICES.md.
+
+// RaceMenu/SKEE ABI declarations identify external interfaces; no claim of ownership of third-party material.
+
 #pragma once
+
+#include "SKEERotationCompat.h"
 
 namespace TMS::RMHeelFix::SKEE
 {
@@ -113,7 +122,7 @@ namespace TMS::RMHeelFix::SKEE
     };
 
     namespace LegacyV2 { class Interface; }
-     
+
     class INiTransformInterface
     {
     public:
@@ -122,6 +131,7 @@ namespace TMS::RMHeelFix::SKEE
 
         bool Bind(IPluginInterface* base, u32 version, bool legacyRuntimeSupported);
         [[nodiscard]] bool UsesLegacyV2() const noexcept { return legacy_ != nullptr; }
+        [[nodiscard]] bool UsesXYZRotation() const noexcept { return rotationConvention_ == RotationCompat::Convention::XYZ; }
 
         bool HasNodeTransformPosition(RE::TESObjectREFR* ref, bool fp, bool female, const char* node, const char* key);
 
@@ -156,6 +166,7 @@ namespace TMS::RMHeelFix::SKEE
 
         static Rotation DecodeRotation(const RE::NiMatrix3& matrix);
 
+        RotationCompat::Convention rotationConvention_{ RotationCompat::Convention::Legacy };
         ModernNiTransformInterface* modern_{ nullptr };
         LegacyV2::Interface* legacy_{ nullptr };
     };
